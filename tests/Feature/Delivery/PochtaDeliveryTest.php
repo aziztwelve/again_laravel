@@ -172,6 +172,27 @@ class PochtaDeliveryTest extends TestCase
         $this->assertSame('Пн–Пт 09:00–21:00, Сб 10:00–18:00', $offices[0]['hours']);
     }
 
+    /** Екатеринбург: 93 подходящих отделения, прежний лимит в 40 отрезал районы дальше 7 км от центра. */
+    public function test_offices_are_not_cut_to_the_nearest_forty_and_are_requested_with_a_wide_search(): void
+    {
+        $raw = [];
+        foreach (range(1, 93) as $i) {
+            $raw[] = ['postal-code' => (string) (620000 + $i), 'type-code' => $i % 2 ? 'ГОПС' : 'СОПС', 'address-source' => "Улица {$i}",
+                'latitude' => 56.8 + $i / 1000, 'longitude' => 60.6, 'distance' => $i * 400.0, 'is-closed' => false, 'working-hours' => []];
+        }
+        // Почтоматы в списке не нужны, повтор индекса показываем один раз.
+        $raw[] = ['postal-code' => '918332', 'type-code' => 'ПОЧТОМАТ', 'address-source' => 'Почтомат', 'latitude' => 56.8, 'longitude' => 60.6, 'distance' => 100.0, 'is-closed' => false];
+        $raw[] = $raw[0];
+        Http::fake(['*/postoffice/1.0/nearby*' => Http::response($raw)]);
+
+        $offices = app(PochtaDeliveryService::class)->offices('Екатеринбург', 56.8389, 60.6057);
+
+        $this->assertCount(93, $offices);
+        $this->assertCount(93, array_unique(array_column($offices, 'code')));
+        $this->assertSame('620093', $offices[92]['code']);
+        Http::assertSent(fn (Request $request) => str_contains($request->url(), 'top=3000') && str_contains($request->url(), 'search-radius=40'));
+    }
+
     public function test_calculate_endpoint_returns_422_with_message_when_office_is_not_selected(): void
     {
         Http::fake();

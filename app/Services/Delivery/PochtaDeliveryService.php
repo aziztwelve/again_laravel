@@ -35,6 +35,18 @@ class PochtaDeliveryService extends DeliveryService
 
     private const ADDRESS_QUALITY_OK = ['GOOD', 'POSTAL_BOX', 'ON_DEMAND'];
 
+    /**
+     * Сколько отделений отдаём и откуда берём. Раньше было 40 ближайших к центру: в Екатеринбурге это
+     * только то, что ближе 7 км, и отделения в районах дальше (Академический и др.) на карту не попадали.
+     * Почта отдаёт всё в радиусе (по запросу `top` до 3000, у Москвы это около 800 подходящих отделений).
+     */
+    private const MAX_OFFICES = 1000;
+
+    private const NEARBY_TOP = 3000;
+
+    /** Радиус поиска, км: если рядом с городом ничего нет, расширяем. */
+    private const SEARCH_RADII = [40, 100];
+
     private const WEEKDAYS = [1 => 'Пн', 2 => 'Вт', 3 => 'Ср', 4 => 'Чт', 5 => 'Пт', 6 => 'Сб', 7 => 'Вс'];
 
     private PochtaClient $client;
@@ -225,10 +237,11 @@ class PochtaDeliveryService extends DeliveryService
      *
      * Координаты берутся из запроса или определяются геокодером по названию города.
      * Если геокодер не ответил, используется поиск Почты по адресу.
+     * Отделения идут от ближайшего к центру города к дальним.
      *
      * @return array<int, array{code:string,type:string,address:string,latitude:float,longitude:float,distance_km:?float,hours:string}>
      */
-    public function offices(string $city, ?float $latitude = null, ?float $longitude = null, int $limit = 40): array
+    public function offices(string $city, ?float $latitude = null, ?float $longitude = null, int $limit = self::MAX_OFFICES): array
     {
         if (! $this->enabled()) {
             throw new RuntimeException('Интеграция Почты России не настроена.');
@@ -245,17 +258,17 @@ class PochtaDeliveryService extends DeliveryService
             return $this->officesByAddress($city, $limit);
         }
 
-        $key = sprintf('pochta:offices:%.3f:%.3f:%d', $latitude, $longitude, $limit);
+        $key = sprintf('pochta:offices:v2:%.3f:%.3f:%d', $latitude, $longitude, $limit);
         if (($cached = Cache::get($key)) !== null) {
             return $cached;
         }
 
         $offices = [];
-        foreach ([30, 100] as $radius) {
+        foreach (self::SEARCH_RADII as $radius) {
             $result = $this->client->request('GET', '/postoffice/1.0/nearby', query: [
                 'latitude' => $latitude,
                 'longitude' => $longitude,
-                'top' => min(100, $limit * 2),
+                'top' => self::NEARBY_TOP,
                 'filter' => 'ALL',
                 'search-radius' => $radius,
             ]);
@@ -516,7 +529,11 @@ class PochtaDeliveryService extends DeliveryService
                 || ! filled($office['postal-code'] ?? null) || ! isset($office['latitude'], $office['longitude'])) {
                 continue;
             }
-            $offices[] = [
+            // Индекс — ключ отделения в списке витрины: повтор (два объекта с одним индексом) оставляем один раз.
+            if (isset($offices[(string) $office['postal-code']])) {
+                continue;
+            }
+            $offices[(string) $office['postal-code']] = [
                 'code' => (string) $office['postal-code'],
                 'type' => $office['type-code'],
                 'address' => trim($office['address-source'] ?? ''),
@@ -531,7 +548,7 @@ class PochtaDeliveryService extends DeliveryService
             }
         }
 
-        return $offices;
+        return array_values($offices);
     }
 
     /** «Пн–Пт 09:00–21:00, Сб 10:00–18:00»: соседние дни с одинаковым временем объединяются. */
