@@ -60,6 +60,19 @@ class UtmLink extends Model
     }
 
     /**
+     * UTM-параметры метки в виде полей заказа (utm_source, utm_medium, …).
+     * Пустые значения не включаются. Заказ хранит их копией: карточка заказа
+     * не меняется, если метку потом отредактируют.
+     */
+    public function orderUtmAttributes(): array
+    {
+        return array_filter(
+            $this->only(['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term']),
+            fn ($value) => $value !== null && $value !== ''
+        );
+    }
+
+    /**
      * Целевой URL c прикреплёнными utm-параметрами (куда ведёт редирект).
      *
      * Хост приводится к актуальному домену на чтении: метки, созданные до

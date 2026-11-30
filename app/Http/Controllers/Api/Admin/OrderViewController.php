@@ -125,15 +125,7 @@ class OrderViewController extends Controller
             'tasks' => $this->formatTasks($order),
             'custom_fields' => $this->orderCustomFieldsService->forOrder($order),
             'viewed_products' => [],  // TODO: трекинг просмотров клиента
-            'source' => [
-                'utm_source' => $order->utm_source,
-                'utm_medium' => $order->utm_medium,
-                'utm_campaign' => $order->utm_campaign,
-                'utm_content' => $order->utm_content,
-                'utm_term' => $order->utm_term,
-                'ip_address' => $order->ip_address,
-                'user_agent' => $order->user_agent,
-            ],
+            'source' => $this->formatSource($order),
             'neighbors' => [
                 'prev_id' => $prevId,
                 'next_id' => $nextId,
@@ -636,5 +628,29 @@ class OrderViewController extends Controller
         });
 
         return $gateway->concat($legacy->all())->values()->all();
+    }
+
+    /**
+     * Блок «Источник» карточки заказа. Параметры UTM берутся из самого заказа, а если там
+     * пусто (заказы до того, как параметры метки стали копироваться), — из метки заказа.
+     */
+    private function formatSource(Order $order): array
+    {
+        $link = $order->utm_link_id
+            ? $order->utmLink()->withTrashed()->with('channel')->first()
+            : null;
+        $fromLink = $link?->orderUtmAttributes() ?? [];
+
+        $utm = [];
+        foreach (['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term'] as $key) {
+            $utm[$key] = $order->{$key} ?: ($fromLink[$key] ?? null);
+        }
+
+        return [
+            'utm_link' => $link ? trim($link->name.($link->channel ? ' ('.$link->channel->name.')' : '')) : null,
+            ...$utm,
+            'ip_address' => $order->ip_address,
+            'user_agent' => $order->user_agent,
+        ];
     }
 }

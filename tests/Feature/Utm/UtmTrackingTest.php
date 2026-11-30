@@ -220,6 +220,78 @@ class UtmTrackingTest extends TestCase
         ]);
     }
 
+    public function test_order_creation_copies_utm_params_from_link(): void
+    {
+        $link = $this->link($this->channel(), ['utm_campaign' => 'sadovskaya', 'utm_medium' => '']);
+
+        $order = app(OrderCreationService::class)->createOrder([
+            'status' => 'new',
+            'payment_status' => 'pending',
+            'total' => 1500,
+            'utm_link_id' => $link->id,
+            'items' => [],
+        ], null);
+
+        $fresh = $order->fresh();
+        $this->assertSame('ig', $fresh->utm_source);
+        $this->assertSame('sadovskaya', $fresh->utm_campaign);
+        $this->assertNull($fresh->utm_medium);
+        $this->assertNull($fresh->utm_content);
+    }
+
+    public function test_order_without_link_keeps_utm_params_empty(): void
+    {
+        $order = app(OrderCreationService::class)->createOrder([
+            'status' => 'new',
+            'payment_status' => 'pending',
+            'total' => 1500,
+            'items' => [],
+        ], null);
+
+        $this->assertNull($order->fresh()->utm_source);
+        $this->assertNull($order->fresh()->utm_link_id);
+    }
+
+    public function test_admin_order_source_falls_back_to_link_params_for_old_orders(): void
+    {
+        $channel = $this->channel(['name' => 'Instagram']);
+        $link = $this->link($channel, ['name' => 'Дарья Садовская', 'utm_campaign' => 'sadovskaya']);
+
+        // Заказ создан до того, как параметры метки стали копироваться: в нём только utm_link_id.
+        $this->makeOrder($link->id, 'paid', 4034, null);
+        $order = Order::query()->where('utm_link_id', $link->id)->firstOrFail();
+        $this->assertNull($order->utm_source);
+
+        $format = new \ReflectionMethod(\App\Http\Controllers\Api\Admin\OrderViewController::class, 'formatSource');
+        $source = $format->invoke(app(\App\Http\Controllers\Api\Admin\OrderViewController::class), $order);
+
+        $this->assertSame('Дарья Садовская (Instagram)', $source['utm_link']);
+        $this->assertSame('ig', $source['utm_source']);
+        $this->assertSame('sadovskaya', $source['utm_campaign']);
+
+        // Метку удалили, заказ всё равно показывает, откуда пришёл.
+        $link->delete();
+        $source = $format->invoke(app(\App\Http\Controllers\Api\Admin\OrderViewController::class), $order->fresh());
+        $this->assertSame('sadovskaya', $source['utm_campaign']);
+    }
+
+    public function test_backfill_migration_copies_link_params_only_into_orders_with_empty_utm(): void
+    {
+        $link = $this->link($this->channel(), ['utm_campaign' => 'sadovskaya']);
+        $this->makeOrder($link->id, 'paid', 100, null);
+        $this->makeOrder($link->id, 'paid', 200, null);
+        $kept = Order::query()->where('total_amount', 200)->firstOrFail();
+        $kept->forceFill(['utm_source' => 'manual', 'utm_campaign' => 'other'])->save();
+
+        (require base_path('database/migrations/2026_11_30_100000_backfill_order_utm_fields_from_links.php'))->up();
+
+        $filled = Order::query()->where('total_amount', 100)->firstOrFail();
+        $this->assertSame('ig', $filled->utm_source);
+        $this->assertSame('sadovskaya', $filled->utm_campaign);
+        $this->assertSame('manual', $kept->fresh()->utm_source);
+        $this->assertSame('other', $kept->fresh()->utm_campaign);
+    }
+
     // === Аналитика: метрики, уникальные посещения, исключение возвратов ===
 
     public function test_analytics_aggregates_metrics_correctly(): void

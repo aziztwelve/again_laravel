@@ -10,6 +10,7 @@ use App\Models\GiftCard\GiftCard;
 use App\Models\Order;
 use App\Models\Promotion;
 use App\Models\PromoCode;
+use App\Models\UtmLink;
 use App\Services\GiftCard\GiftCardService;
 use App\Services\Promotion\PromotionService;
 use Exception;
@@ -108,7 +109,9 @@ class OrderCreationService
 
             // UTM-атрибуция: метка берётся из куки utm_link_id (см.
             // docs/tasks/utm-tracking.md, решение #2). NULL если перехода по
-            // UTM-ссылке не было.
+            // UTM-ссылке не было. Параметры метки (utm_source, utm_campaign, …)
+            // копируются в заказ, иначе карточка заказа показывает пустой источник.
+            ...$this->utmFieldsFor($orderData['utm_link_id'] ?? null),
             'utm_link_id' => $orderData['utm_link_id'] ?? null,
 
             // Временные метки
@@ -260,6 +263,19 @@ class OrderCreationService
     /**
      * Уникальный 32-символьный hex-токен для публичной ссылки /orders/{token}.
      */
+    /**
+     * Поля utm_* заказа из UTM-метки (пусто, если заказ пришёл не по метке).
+     * Метка может быть уже удалена (soft delete), но заказ к ней всё равно относится.
+     */
+    private function utmFieldsFor(mixed $linkId): array
+    {
+        if (! is_numeric($linkId)) {
+            return [];
+        }
+
+        return UtmLink::withTrashed()->find((int) $linkId)?->orderUtmAttributes() ?? [];
+    }
+
     private function generateViewToken(): string
     {
         do {
