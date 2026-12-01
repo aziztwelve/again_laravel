@@ -22,6 +22,7 @@ use Illuminate\Support\Facades\Log;
 class OrderService
 {
     use GuardsDocumentCreation;
+    use MergesPositions;
 
     private string $baseURL = 'https://api.moysklad.ru/api/remap/1.2';
     private string $token;
@@ -316,14 +317,16 @@ class OrderService
     private function logIncompletePositionsIfAny(Order $order, array $positions): void
     {
         $totalItems = $order->items->count();
+        $skippedItems = $order->items->filter(fn ($item) => ! $item->moyskladAssortment());
 
-        if ($totalItems > 0 && count($positions) < $totalItems) {
-            $skippedItems = $order->items->filter(fn ($item) => ! $item->moyskladAssortment());
+        // Позиции с одним товаром объединяются, поэтому строк может быть меньше, чем позиций заказа:
+        // неполным считаем состав, только если не хватает товара с uuid.
+        if ($totalItems > 0 && $skippedItems->isNotEmpty()) {
 
             Log::warning('MoySklad: заказ выгружается с неполным составом — часть позиций не синхронизирована', [
                 'order_id'      => $order->id,
                 'total_items'   => $totalItems,
-                'synced_items'  => count($positions),
+                'synced_items'  => $totalItems - $skippedItems->count(),
                 'skipped_items' => $skippedItems->map(fn ($item) => [
                     'order_item_id' => $item->id,
                     'product_id'    => $item->product_id,
@@ -640,7 +643,8 @@ class OrderService
             ];
         }
 
-        return $positions;
+        // Один товар — одна строка: подарок с тем же товаром, что и в заказе, не должен идти второй строкой.
+        return $this->mergePositionsByAssortment($positions);
     }
 
     /**

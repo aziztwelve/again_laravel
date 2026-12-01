@@ -20,6 +20,8 @@ use Illuminate\Support\Facades\Log;
  */
 class DemandService
 {
+    use MergesPositions;
+
     private string $baseURL = 'https://api.moysklad.ru/api/remap/1.2';
     private string $token;
 
@@ -224,6 +226,7 @@ class DemandService
             ];
         }
 
-        return $positions;
+        // Сканер при отгрузке не принимает один товар двумя строками (например, купленный и подаренный).
+        return $this->mergePositionsByAssortment($positions);
     }
 }
