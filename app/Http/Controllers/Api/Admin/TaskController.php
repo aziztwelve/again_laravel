@@ -40,7 +40,10 @@ class TaskController extends Controller
             'order:id,order_number',
             'labels',
             'comments.user.profile'
-        ])->latest();
+        ])
+            // Выполненные задачи уходят в конец списка (на всех страницах), внутри групп — новые сверху.
+            ->orderByRaw('completed_at is not null')
+            ->latest();
 
         // Фильтры
         if (!empty($filters['search'])) {

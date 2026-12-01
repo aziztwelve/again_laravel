@@ -534,8 +534,9 @@ class OrderViewController extends Controller
      */
     private function formatTasks(Order $order): array
     {
+        // Невыполненные сверху (новые первыми), выполненные — в конце списка.
         return $order->tasks
-            ->sortByDesc('id')
+            ->sort(fn ($a, $b) => [(bool) $a->completed_at, -$a->id] <=> [(bool) $b->completed_at, -$b->id])
             ->map(function ($task) {
                 $assignee = $task->assignee;
                 return [
