@@ -2,7 +2,9 @@
 
 namespace App\Services\MoySklad;
 
+use App\Enums\OrderStatus;
 use App\Models\DeliveryServiceSetting;
+use App\Models\Order;
 use Carbon\Carbon;
 use Evgeek\Moysklad\MoySklad;
 use Exception;
@@ -202,42 +204,68 @@ class ReportService
         ];
     }
 
+    /**
+     * Сводка заказов из базы магазина, без отменённых. МойСклад считает все заказы подряд (с отменёнными)
+     * и такой отчёт не фильтрует по состоянию. Количество заказов с запуска у базы и МойСклад совпадает.
+     */
     public function financialSummaryOrders(Request $request)
     {
         [$dateFrom, $dateTo] = $this->reportPeriod($request);
         $interval = $this->plotInterval($request, $dateFrom, $dateTo);
 
-        $response = Http::withHeaders([
-            'Authorization' => 'Bearer ' . $this->token,
-            'Accept-Encoding' => 'gzip',
-            'Content-Type' => 'application/json',
-        ])->get('https://api.moysklad.ru/api/remap/1.2/report/orders/plotseries', [
-                    'momentFrom' => $dateFrom->format('Y-m-d H:i:s'),
-                    'momentTo' => $dateTo->format('Y-m-d H:i:s'),
-                    'interval' => $interval,
-                ]);
+        $bucketFormat = match ($interval) {
+            'hour' => '%Y-%m-%d %H:00:00',
+            'month' => '%Y-%m-01',
+            default => '%Y-%m-%d',
+        };
 
-        $data = $response->json();
+        $rows = Order::query()
+            ->whereBetween('created_at', [$dateFrom, $dateTo])
+            ->where('status', '!=', OrderStatus::CANCELLED->value)
+            ->selectRaw('DATE_FORMAT(created_at, ?) as bucket, COUNT(*) as quantity, SUM(total_amount) as total', [$bucketFormat])
+            ->groupBy('bucket')
+            ->get()
+            ->keyBy('bucket');
+
+        // Точки без заказов тоже нужны: иначе на графике пропадают пустые часы и дни.
+        $cursor = match ($interval) {
+            'hour' => $dateFrom->copy()->startOfHour(),
+            'month' => $dateFrom->copy()->startOfMonth(),
+            default => $dateFrom->copy()->startOfDay(),
+        };
+        $keyFormat = match ($interval) {
+            'hour' => 'Y-m-d H:00:00',
+            'month' => 'Y-m-01',
+            default => 'Y-m-d',
+        };
 
         $totalQuantity = 0;
-        $totalSum = 0;
+        $totalSum = 0.0;
         $series = [];
 
-        foreach ($data['series'] ?? [] as $item) {
-            $totalQuantity += $item['quantity'];
-            $totalSum += $item['sum'];
-            $series[] = [
-                'date' => Carbon::parse($item['date'])->format($interval === 'hour' ? 'Y-m-d H:i' : 'Y-m-d'),
-                'quantity' => $item['quantity'],
-                'sum' => $this->rubles($item['sum']),
-            ];
-        }
+        while ($cursor->lte($dateTo)) {
+            $row = $rows->get($cursor->format($keyFormat));
+            $quantity = (int) ($row->quantity ?? 0);
+            $sum = round((float) ($row->total ?? 0), 2);
 
-        usort($series, fn ($a, $b) => strcmp($a['date'], $b['date']));
+            $totalQuantity += $quantity;
+            $totalSum += $sum;
+            $series[] = [
+                'date' => $cursor->format($interval === 'hour' ? 'Y-m-d H:i' : 'Y-m-d'),
+                'quantity' => $quantity,
+                'sum' => $sum,
+            ];
+
+            match ($interval) {
+                'hour' => $cursor->addHour(),
+                'month' => $cursor->addMonth(),
+                default => $cursor->addDay(),
+            };
+        }
 
         return [
             'total_quantity' => $totalQuantity,
-            'total_sum' => $this->rubles($totalSum),
+            'total_sum' => round($totalSum, 2),
             'series' => $series,
         ];
     }

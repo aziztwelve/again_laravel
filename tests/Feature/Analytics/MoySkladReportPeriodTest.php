@@ -3,6 +3,7 @@
 namespace Tests\Feature\Analytics;
 
 use App\Models\DeliveryServiceSetting;
+use App\Models\Order;
 use App\Services\MoySklad\ReportService;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\Client\Request as HttpRequest;
@@ -85,10 +86,10 @@ class MoySkladReportPeriodTest extends TestCase
     {
         $this->fakeMoySklad();
 
-        (new ReportService())->financialSummaryOrders($this->request(['from' => '2026-01-01 00:00:00', 'to' => '2026-11-10 23:59:59']));
+        (new ReportService())->financialSummarySales($this->request(['from' => '2026-01-01 00:00:00', 'to' => '2026-11-10 23:59:59']));
 
-        $this->assertSame('2026-11-04 00:00:00', $this->sentParam('report/orders/plotseries', 'momentFrom'));
-        $this->assertSame('2026-11-10 23:59:59', $this->sentParam('report/orders/plotseries', 'momentTo'));
+        $this->assertSame('2026-11-04 00:00:00', $this->sentParam('report/sales/plotseries', 'momentFrom'));
+        $this->assertSame('2026-11-10 23:59:59', $this->sentParam('report/sales/plotseries', 'momentTo'));
     }
 
     public function test_period_after_launch_is_kept_as_chosen(): void
@@ -121,9 +122,6 @@ class MoySkladReportPeriodTest extends TestCase
         $this->assertSame(12500.5, $sales['total_sum']);
         $this->assertSame([10000.0, 2500.5], array_column($sales['series'], 'sum'));
 
-        $orders = $service->financialSummaryOrders($this->request());
-        $this->assertSame(5000.0, $orders['total_sum']);
-
         $income = $service->income_by_products($this->request());
         $this->assertSame(1500.5, $income['total_profit']);
         $this->assertSame(4000.5, $income['total_revenue']);
@@ -138,15 +136,93 @@ class MoySkladReportPeriodTest extends TestCase
                 ['date' => '2026-11-04 00:00:00', 'quantity' => 1, 'sum' => 200],
                 ['date' => '2026-11-08 00:00:00', 'quantity' => 1, 'sum' => 300],
             ]]),
-            '*report/orders/plotseries*' => Http::response(['series' => [
-                ['date' => '2026-11-10 00:00:00', 'quantity' => 1, 'sum' => 100],
-                ['date' => '2026-11-05 00:00:00', 'quantity' => 1, 'sum' => 200],
-            ]]),
         ]);
         $service = new ReportService();
 
         $this->assertSame(['2026-11-04', '2026-11-08', '2026-11-29'], array_column($service->financialSummarySales($this->request())['series'], 'date'));
-        $this->assertSame(['2026-11-05', '2026-11-10'], array_column($service->financialSummaryOrders($this->request())['series'], 'date'));
+    }
+
+    private function order(string $status, float $total, string $createdAt): Order
+    {
+        static $counter = 0;
+        $counter++;
+
+        $order = Order::create([
+            'order_number' => 'REP-'.$counter,
+            'client_id' => null,
+            'status' => $status,
+            'payment_status' => 'paid',
+            'total_amount' => $total,
+        ]);
+
+        return tap($order, fn (Order $o) => $o->forceFill(['created_at' => $createdAt])->save());
+    }
+
+    public function test_orders_summary_does_not_count_cancelled_orders(): void
+    {
+        // Далёкий период: в тестовой базе его заказов нет.
+        config(['analytics.start_date' => '2031-03-01 00:00:00']);
+        $this->travelTo(now()->setDate(2031, 3, 10)->setTime(12, 0));
+
+        $this->order('delivered', 1000, '2031-03-02 10:00:00');
+        $this->order('new', 500.5, '2031-03-02 15:30:00');
+        $this->order('cancelled', 9999, '2031-03-02 16:00:00');
+        $this->order('processing', 250, '2031-03-04 09:00:00');
+        $this->order('cancelled', 7777, '2031-03-04 09:30:00');
+        $this->order('delivered', 4000, '2031-02-20 12:00:00');
+
+        $orders = (new ReportService())->financialSummaryOrders($this->request());
+
+        $this->assertSame(3, $orders['total_quantity']);
+        $this->assertSame(1750.5, $orders['total_sum']);
+
+        $byDate = array_column($orders['series'], null, 'date');
+        $this->assertSame(2, $byDate['2031-03-02']['quantity']);
+        $this->assertSame(1500.5, $byDate['2031-03-02']['sum']);
+        $this->assertSame(1, $byDate['2031-03-04']['quantity']);
+        $this->assertSame(0, $byDate['2031-03-03']['quantity']);
+        $this->assertSame('2031-03-01', $orders['series'][0]['date']);
+        $this->assertSame('2031-03-10', end($orders['series'])['date']);
+    }
+
+    public function test_orders_summary_ignores_orders_before_launch_and_respects_chosen_period(): void
+    {
+        config(['analytics.start_date' => '2031-03-01 00:00:00']);
+        $this->travelTo(now()->setDate(2031, 3, 10)->setTime(12, 0));
+
+        $this->order('delivered', 4000, '2031-02-28 23:59:00');
+        $this->order('delivered', 100, '2031-03-05 10:00:00');
+        $this->order('delivered', 200, '2031-03-06 23:59:30');
+        $this->order('delivered', 300, '2031-03-07 00:00:00');
+
+        $service = new ReportService();
+
+        $chosen = $service->financialSummaryOrders($this->request(['from' => '2031-03-05 00:00:00', 'to' => '2031-03-06 23:59:59']));
+        $this->assertSame(2, $chosen['total_quantity']);
+        $this->assertSame(300.0, $chosen['total_sum']);
+
+        $beforeLaunch = $service->financialSummaryOrders($this->request(['from' => '2031-01-01 00:00:00', 'to' => '2031-02-28 23:59:59']));
+        $this->assertSame(0, $beforeLaunch['total_quantity']);
+        $this->assertSame(0.0, $beforeLaunch['total_sum']);
+    }
+
+    public function test_orders_summary_by_hour_for_one_day(): void
+    {
+        config(['analytics.start_date' => '2031-03-01 00:00:00']);
+        $this->travelTo(now()->setDate(2031, 3, 10)->setTime(12, 0));
+
+        $this->order('delivered', 100, '2031-03-05 09:15:00');
+        $this->order('cancelled', 900, '2031-03-05 09:40:00');
+        $this->order('delivered', 50, '2031-03-05 11:00:00');
+
+        $orders = (new ReportService())->financialSummaryOrders($this->request(['from' => '2031-03-05 00:00:00', 'to' => '2031-03-05 23:59:59']));
+        $byDate = array_column($orders['series'], null, 'date');
+
+        $this->assertSame(24, count($orders['series']));
+        $this->assertSame(1, $byDate['2031-03-05 09:00']['quantity']);
+        $this->assertSame(100.0, $byDate['2031-03-05 09:00']['sum']);
+        $this->assertSame(1, $byDate['2031-03-05 11:00']['quantity']);
+        $this->assertSame(0, $byDate['2031-03-05 10:00']['quantity']);
     }
 
     public function test_income_report_uses_launch_date_when_no_period_given(): void
