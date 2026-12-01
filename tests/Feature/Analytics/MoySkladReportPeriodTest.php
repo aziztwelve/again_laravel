@@ -130,6 +130,25 @@ class MoySkladReportPeriodTest extends TestCase
         $this->assertSame(2500.0, $income['total_cost']);
     }
 
+    public function test_series_are_sorted_by_date(): void
+    {
+        Http::fake([
+            '*report/sales/plotseries*' => Http::response(['series' => [
+                ['date' => '2026-11-29 00:00:00', 'quantity' => 1, 'sum' => 100],
+                ['date' => '2026-11-04 00:00:00', 'quantity' => 1, 'sum' => 200],
+                ['date' => '2026-11-08 00:00:00', 'quantity' => 1, 'sum' => 300],
+            ]]),
+            '*report/orders/plotseries*' => Http::response(['series' => [
+                ['date' => '2026-11-10 00:00:00', 'quantity' => 1, 'sum' => 100],
+                ['date' => '2026-11-05 00:00:00', 'quantity' => 1, 'sum' => 200],
+            ]]),
+        ]);
+        $service = new ReportService();
+
+        $this->assertSame(['2026-11-04', '2026-11-08', '2026-11-29'], array_column($service->financialSummarySales($this->request())['series'], 'date'));
+        $this->assertSame(['2026-11-05', '2026-11-10'], array_column($service->financialSummaryOrders($this->request())['series'], 'date'));
+    }
+
     public function test_income_report_uses_launch_date_when_no_period_given(): void
     {
         $this->fakeMoySklad();

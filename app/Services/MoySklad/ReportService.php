@@ -192,6 +192,8 @@ class ReportService
             ];
         }
 
+        // МойСклад отдаёт точки не по порядку: график должен идти по датам
+        usort($series, fn ($a, $b) => strcmp($a['date'], $b['date']));
 
         return [
             'total_quantity' => $totalQuantity,
@@ -230,6 +232,8 @@ class ReportService
                 'sum' => $this->rubles($item['sum']),
             ];
         }
+
+        usort($series, fn ($a, $b) => strcmp($a['date'], $b['date']));
 
         return [
             'total_quantity' => $totalQuantity,
