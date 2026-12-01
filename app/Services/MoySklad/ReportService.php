@@ -31,6 +31,55 @@ class ReportService
     }
 
 
+    /**
+     * Период отчёта: не раньше начала учёта (config analytics.start_date), по умолчанию от него до сейчас.
+     * Выбранный период целиком до начала учёта даёт пустой отчёт (from = to).
+     *
+     * @return array{0: Carbon, 1: Carbon}
+     */
+    private function reportPeriod(Request $request): array
+    {
+        $start = Carbon::parse((string) config('analytics.start_date'));
+
+        $from = $request->get('from') ? Carbon::parse($request->get('from')) : $start->copy();
+        $to = $request->get('to') ? Carbon::parse($request->get('to')) : now();
+
+        if ($from->lt($start)) {
+            $from = $start->copy();
+        }
+        if ($to->lt($from)) {
+            $to = $from->copy();
+        }
+
+        return [$from, $to];
+    }
+
+    /**
+     * МойСклад отдаёт суммы в копейках: в отчётах для людей нужны рубли.
+     */
+    private function rubles(mixed $kopecks): float
+    {
+        return round(((float) $kopecks) / 100, 2);
+    }
+
+    /**
+     * Шаг графика по длине периода: сутки — по часам, до трёх месяцев — по дням, дальше — по месяцам.
+     */
+    private function plotInterval(Request $request, Carbon $from, Carbon $to): string
+    {
+        if (in_array($request->get('interval'), ['hour', 'day', 'month'], true)) {
+            return $request->get('interval');
+        }
+
+        $days = $from->diffInDays($to);
+
+        return match (true) {
+            $days <= 1 => 'hour',
+            $days <= 93 => 'day',
+            default => 'month',
+        };
+    }
+
     public function report_dashboard($type)
     {
 
@@ -54,6 +103,7 @@ class ReportService
     public function income_by_products(Request $request)
     {
         try {
+            [$periodFrom, $periodTo] = $this->reportPeriod($request);
             $limit = 1000;
             $offset = 0;
             // $allProductsProfit = [];
@@ -68,8 +118,8 @@ class ReportService
                     'Accept-Encoding' => 'gzip',
                     'Content-Type' => 'application/json',
                 ])->get("{$this->baseURL}/report/profit/byproduct", [
-                            'momentFrom' => $request->get('from'),
-                            'momentTo' => $request->get('to'),
+                            'momentFrom' => $periodFrom->format('Y-m-d H:i:s'),
+                            'momentTo' => $periodTo->format('Y-m-d H:i:s'),
                             'limit' => $limit,
                             'offset' => $offset,
                         ]);
@@ -94,9 +144,9 @@ class ReportService
 
 
             return [
-                'total_profit' => $totalProfit,
-                'total_revenue' => $totalRevenue,
-                'total_cost' => $totalCost,
+                'total_profit' => $this->rubles($totalProfit),
+                'total_revenue' => $this->rubles($totalRevenue),
+                'total_cost' => $this->rubles($totalCost),
             ];
         } catch (Exception $e) {
             return [
@@ -110,27 +160,8 @@ class ReportService
 
     public function financialSummarySales(Request $request)
     {
-
-        $dateFrom = $request->get('from')
-            ? Carbon::createFromFormat('Y-m-d H:i:s', $request->get('from'))
-            : now()->startOfDay();
-
-        $dateTo = $request->get('to')
-            ? Carbon::createFromFormat('Y-m-d H:i:s', $request->get('to'))
-            : now()->endOfDay();
-
-        $diffInDays = $dateFrom->diffInDays($dateTo);
-
-        if (in_array($request->get('interval'), ['hour', 'day', 'month'])) {
-            $interval = $request->get('interval');
-        }
-
-        $interval = match (true) {
-            $diffInDays <= 1 => 'hour',
-            // $diffInDays <= 7 => 'day',
-            $diffInDays <= 31 => 'day',
-            default => 'month',
-        };
+        [$dateFrom, $dateTo] = $this->reportPeriod($request);
+        $interval = $this->plotInterval($request, $dateFrom, $dateTo);
 
         $response = Http::withHeaders([
             'Authorization' => 'Bearer ' . $this->token,
@@ -154,40 +185,25 @@ class ReportService
             $totalSum += $item['sum'];
 
             $series[] = [
-                // Берем только дату (без времени)
-                'date' => Carbon::parse($item['date'])->format('Y-m-d'),
+                // По часам подпись с временем, иначе все точки дня подписаны одной датой
+                'date' => Carbon::parse($item['date'])->format($interval === 'hour' ? 'Y-m-d H:i' : 'Y-m-d'),
                 'quantity' => $item['quantity'],
-                'sum' => $item['sum'],
+                'sum' => $this->rubles($item['sum']),
             ];
         }
 
 
         return [
             'total_quantity' => $totalQuantity,
-            'total_sum' => $totalSum,
+            'total_sum' => $this->rubles($totalSum),
             'series' => $series,
         ];
     }
 
     public function financialSummaryOrders(Request $request)
     {
-        $dateFrom = $request->get('from')
-            ? Carbon::createFromFormat('Y-m-d H:i:s', $request->get('from'))
-            : now()->startOfDay();
-
-        $dateTo = $request->get('to')
-            ? Carbon::createFromFormat('Y-m-d H:i:s', $request->get('to'))
-            : now()->endOfDay();
-
-        $diffInDays = $dateFrom->diffInDays($dateTo);
-
-        $interval = in_array($request->get('interval'), ['hour', 'day', 'month'])
-            ? $request->get('interval')
-            : match (true) {
-                $diffInDays <= 1 => 'hour',
-                $diffInDays <= 31 => 'day',
-                default => 'month',
-            };
+        [$dateFrom, $dateTo] = $this->reportPeriod($request);
+        $interval = $this->plotInterval($request, $dateFrom, $dateTo);
 
         $response = Http::withHeaders([
             'Authorization' => 'Bearer ' . $this->token,
@@ -209,15 +225,15 @@ class ReportService
             $totalQuantity += $item['quantity'];
             $totalSum += $item['sum'];
             $series[] = [
-                'date' => Carbon::parse($item['date'])->format('Y-m-d'),
+                'date' => Carbon::parse($item['date'])->format($interval === 'hour' ? 'Y-m-d H:i' : 'Y-m-d'),
                 'quantity' => $item['quantity'],
-                'sum' => $item['sum'],
+                'sum' => $this->rubles($item['sum']),
             ];
         }
 
         return [
             'total_quantity' => $totalQuantity,
-            'total_sum' => $totalSum,
+            'total_sum' => $this->rubles($totalSum),
             'series' => $series,
         ];
     }
