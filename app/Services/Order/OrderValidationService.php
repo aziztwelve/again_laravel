@@ -418,10 +418,15 @@ class OrderValidationService
 
     private function checkProductActive($model, int $index): ?array
     {
-        if (! $model->is_active) {
+        // Для варианта мало флага самого варианта: если товар выключен или удалён, заказать его
+        // нельзя (удалённый товар связь product не вернёт). Раньше проверялся только вариант,
+        // и выключенный товар проходил оформление из старой корзины.
+        $product = $model instanceof ProductVariant ? $model->product : $model;
+
+        if (! $product || ! $product->is_active || ! $model->is_active) {
             return [
                 'item' => $index,
-                'message' => "Товар '{$model->name}' недоступен для заказа",
+                'message' => "Товар '".($product->name ?? $model->name)."' недоступен для заказа",
                 'code' => 'PRODUCT_INACTIVE',
             ];
         }

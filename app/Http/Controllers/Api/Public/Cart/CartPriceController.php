@@ -52,15 +52,18 @@ class CartPriceController extends Controller
 
             $model = null;
             if ($variantId) {
+                // Вариант доступен, только пока включён и не удалён сам товар. Если варианта нет,
+                // цену товара не подставляем: заказать позицию с пропавшим вариантом всё равно нельзя.
                 $model = ProductVariant::query()
                     ->whereNull('deleted_at')
                     ->where('is_active', true)
                     ->where('id', $variantId)
                     ->where('product_id', $productId)
+                    ->whereHas('product', fn ($product) => $product->where('is_active', true))
                     ->first();
             }
 
-            if (! $model) {
+            if (! $model && ! $variantId) {
                 $model = Product::query()
                     ->whereNull('deleted_at')
                     ->where('is_active', true)
