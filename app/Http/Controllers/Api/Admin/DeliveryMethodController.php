@@ -114,7 +114,8 @@ class DeliveryMethodController extends Controller
     public function filter_services()
     {
         return response()->json(collect(config('delivery_services'))
-            ->map(fn (array $service, string $key) => ['value' => $key, 'label' => $service['label']])
+            // codes нужны таблице заказов: по коду способа доставки заказа она подписывает его так же, как фильтр.
+            ->map(fn (array $service, string $key) => ['value' => $key, 'label' => $service['label'], 'codes' => $service['codes']])
             ->values());
     }
 
