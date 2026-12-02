@@ -470,6 +470,10 @@ class OrderController extends Controller
         if ($reason = $this->orderUpdateService->compositionLockedReason($order, $data)) {
             return $this->errorResponse($reason, 422);
         }
+        if (isset($data['items']) && is_array($data['items'])
+            && $problem = $this->orderUpdateService->shopGiftProblem($order, $data['items'])) {
+            return $this->errorResponse($problem, 422);
+        }
 
         DB::beginTransaction();
 
@@ -484,6 +488,12 @@ class OrderController extends Controller
                 DB::rollBack();
 
                 return $this->errorResponse($reason, 422);
+            }
+            if (isset($data['items']) && is_array($data['items'])
+                && $problem = $this->orderUpdateService->shopGiftProblem($order, $data['items'])) {
+                DB::rollBack();
+
+                return $this->errorResponse($problem, 422);
             }
             $success = $this->orderUpdateService->update($order, $data);
 

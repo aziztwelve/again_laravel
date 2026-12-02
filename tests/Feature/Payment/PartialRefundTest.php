@@ -4,13 +4,16 @@ namespace Tests\Feature\Payment;
 
 use App\Enums\OrderStatus;
 use App\Enums\PaymentStatus;
+use App\Models\Client;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\PaymentRefund;
 use App\Models\User;
+use App\Services\Notifications\Jobs\SendNotificationJob;
 use App\Services\Order\OrderPaymentBalance;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Http;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -38,6 +41,8 @@ class PartialRefundTest extends TestCase
         ]);
         // Сервис платежей собирается один раз из config: пересобираем с тестовыми настройками.
         app()->forgetInstance('payment');
+        // Сообщения клиенту о возврате в этих тестах не отправляем: проверяем только, что они поставлены.
+        Bus::fake([SendNotificationJob::class]);
         Sanctum::actingAs(User::factory()->create());
     }
 
@@ -275,5 +280,78 @@ class PartialRefundTest extends TestCase
         $this->assertSame(500.0, $balance['refunded']);
         $this->assertSame(500.0, $balance['balance'], 'после возврата 500 клиенту снова доплачивать 500');
         $this->assertSame('to_pay', $balance['state']);
+    }
+
+    // === Сообщение клиенту о возврате (Q10) ===
+
+    private function withClient(Order $order, string $email = 'client-refund@example.com', string $number = '4242'): Order
+    {
+        $client = Client::create(['email' => $email]);
+        $order->update(['client_id' => $client->id, 'order_number' => $number]);
+
+        return $order->fresh();
+    }
+
+    public function test_client_gets_one_short_message_with_the_refunded_amount(): void
+    {
+        [$order, $payment] = $this->paidOrder(3000);
+        $order = $this->withClient($order);
+        $this->fakeCloudPayments();
+
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 250, 'reason' => 'Служебная причина'])->assertOk();
+
+        Bus::assertDispatchedTimes(SendNotificationJob::class, 1);
+        Bus::assertDispatched(SendNotificationJob::class, function (SendNotificationJob $job) {
+            $properties = (array) $job;
+            $message = collect($properties)->first(fn ($value, $key) => str_ends_with((string) $key, 'message'));
+            $data = collect($properties)->first(fn ($value, $key) => str_ends_with((string) $key, 'data'));
+
+            return str_contains($message, '250 ₽') && str_contains($message, '№4242')
+                && ! str_contains($message, 'Служебная причина')
+                && $data['type'] === 'order_refund'
+                && str_contains($data['html'], '250 ₽');
+        });
+    }
+
+    public function test_repeated_webhook_and_manual_mark_notify_once_per_refund(): void
+    {
+        [$order, $payment] = $this->paidOrder(3000);
+        $order = $this->withClient($order);
+        $payment->update(['provider_payment_id' => '9001']);
+
+        $this->webhook(['TransactionId' => 7030, 'PaymentTransactionId' => 9001, 'Amount' => 100, 'Currency' => 'RUB'])->assertOk();
+        $this->webhook(['TransactionId' => 7030, 'PaymentTransactionId' => 9001, 'Amount' => 100, 'Currency' => 'RUB'])->assertOk();
+        Bus::assertDispatchedTimes(SendNotificationJob::class, 1);
+
+        [$robokassaOrder, $robokassaPayment] = $this->paidOrder(2000, 'robokassa');
+        $robokassaOrder = $this->withClient($robokassaOrder, 'client-robokassa@example.com', '4243');
+        $this->postJson("/api/orders/{$robokassaOrder->id}/refunds", ['payment_id' => $robokassaPayment->id, 'amount' => 300, 'manual' => true])->assertOk();
+        Bus::assertDispatchedTimes(SendNotificationJob::class, 2);
+    }
+
+    public function test_refunds_carried_over_from_the_old_scheme_and_a_disabled_setting_send_nothing(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        $order = $this->withClient($order);
+
+        app(\App\Services\Payment\PaymentRefundService::class)->record($payment, 1000, PaymentRefund::SOURCE_LEGACY);
+        Bus::assertNothingDispatched();
+
+        config(['order_notifications.refund.enabled' => false]);
+        [$other, $otherPayment] = $this->paidOrder(1000);
+        $other = $this->withClient($other, 'other-client@example.com', '4244');
+        app(\App\Services\Payment\PaymentRefundService::class)->record($otherPayment, 100, PaymentRefund::SOURCE_MANUAL);
+        Bus::assertNothingDispatched();
+    }
+
+    public function test_order_without_contacts_is_refunded_without_a_message(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        $this->fakeCloudPayments();
+
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 100])->assertOk();
+
+        $this->assertSame(1, $payment->refunds()->count());
+        Bus::assertNothingDispatched();
     }
 }

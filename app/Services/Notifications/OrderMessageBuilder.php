@@ -99,6 +99,41 @@ class OrderMessageBuilder
      *
      * @return array{message:string, html:string, subject:string}
      */
+    /**
+     * Сообщение «Мы вернули деньги». Причину возврата клиенту не пишем: она служебная и остаётся в истории заказа.
+     *
+     * @return array{message: string, html: string, subject: string}
+     */
+    public function buildOrderRefunded(Order $order, float $amount): array
+    {
+        $orderNumber = $order->order_number ?? $order->id;
+        $money = OrderMessageText::money($amount);
+        $orderUrl = filled($order->view_token) ? PublicUrl::to('/orders/'.$order->view_token) : null;
+
+        $blocks = [[
+            OrderMessageText::greeting($order),
+            "Мы вернули {$money} по заказу №{$orderNumber}.",
+        ], [
+            'Деньги придут на ту же карту или счёт, с которых была оплата. Срок зачисления зависит от вашего банка.',
+        ]];
+        if ($orderUrl) {
+            $blocks[] = [['label' => 'Открыть заказ', 'url' => $orderUrl]];
+        }
+
+        $body = view('emails.order-refund', [
+            'greeting' => OrderMessageText::greeting($order),
+            'money' => $money,
+            'orderNumber' => $orderNumber,
+            'orderUrl' => $orderUrl,
+        ])->render();
+
+        return [
+            'message' => OrderMessageText::plain($blocks),
+            'html' => view('emails.shell', ['title' => "Возврат по заказу {$orderNumber}", 'body' => $body])->render(),
+            'subject' => "AGAIN | Возврат по заказу {$orderNumber}",
+        ];
+    }
+
     public function buildOrderPaid(Order $order): array
     {
         $order->loadMissing(['address', 'client.profile', 'deliveryMethod']);

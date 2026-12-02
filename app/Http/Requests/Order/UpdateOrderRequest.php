@@ -72,6 +72,8 @@ class UpdateOrderRequest extends FormRequest
             'items' => 'nullable|array',
             'items.*.id' => 'nullable|integer',
             'items.*.is_gift' => 'nullable|boolean',
+            // Причина подарка от магазина: обязательна для новой подарочной позиции, пишется в историю заказа.
+            'items.*.gift_reason' => 'nullable|string|max:255',
             'items.*.product_id' => 'required|integer|exists:products,id',
             'items.*.variant_id' => 'nullable|integer',
             'items.*.product_variant_id' => 'nullable|integer',

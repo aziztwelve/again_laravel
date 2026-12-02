@@ -5,9 +5,11 @@ namespace App\Services\Payment;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\PaymentRefund;
+use App\Services\Notifications\OrderNotificationService;
 use App\Services\Order\OrderHistoryService;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Возвраты по платежам: запись возврата и частичный возврат из админки.
@@ -43,7 +45,7 @@ class PaymentRefundService
         ?string $reason = null,
         ?array $providerData = null,
     ): PaymentRefund {
-        return DB::transaction(function () use ($payment, $amount, $source, $providerRefundId, $userId, $reason, $providerData) {
+        $refund = DB::transaction(function () use ($payment, $amount, $source, $providerRefundId, $userId, $reason, $providerData) {
             // Блокировка платежа: API-ответ и вебхук провайдера об одном возврате не должны записаться дважды.
             $locked = Payment::query()->lockForUpdate()->findOrFail($payment->id);
 
@@ -97,6 +99,29 @@ class PaymentRefundService
 
             return $refund;
         });
+
+        // Клиенту уходит одно сообщение на новый возврат; найденная или усыновлённая запись не создавалась заново.
+        if ($refund->wasRecentlyCreated && $source !== PaymentRefund::SOURCE_LEGACY) {
+            $this->notifyCustomer($refund);
+        }
+
+        return $refund;
+    }
+
+    /** Сообщение клиенту о возврате. Сбой отправки не должен ломать сам возврат: деньги уже вернули. */
+    private function notifyCustomer(PaymentRefund $refund): void
+    {
+        try {
+            $order = Order::query()->with('client.profile')->find($refund->order_id);
+            if ($order) {
+                app(OrderNotificationService::class)->notifyOrderRefunded($order, $refund);
+            }
+        } catch (\Throwable $exception) {
+            Log::error('Failed to queue the refund notification', [
+                'refund_id' => $refund->id,
+                'error' => $exception->getMessage(),
+            ]);
+        }
     }
 
     /**

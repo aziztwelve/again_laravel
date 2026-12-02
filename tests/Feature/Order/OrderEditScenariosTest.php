@@ -540,4 +540,203 @@ class OrderEditScenariosTest extends TestCase
         $this->assertNotNull($note);
         $this->assertStringContainsString('К доплате 2', $note->description);
     }
+
+    // === Сценарий №3: подарок от магазина ===
+
+    private function stockOf(Product $product): float
+    {
+        return (float) Product::query()->whereKey($product->id)->value('stock_quantity');
+    }
+
+    private function giftRow(Product $product, int $quantity = 1, string $reason = 'Компенсация за задержку'): array
+    {
+        return ['product_id' => $product->id, 'quantity' => $quantity, 'price' => (float) $product->price, 'is_gift' => true, 'gift_reason' => $reason];
+    }
+
+    public function test_shop_gift_is_added_for_free_with_stock_write_off_and_history_reason(): void
+    {
+        $paid = $this->product(30000);
+        $gift = $this->product(900);
+        $order = $this->order(['payment_status' => PaymentStatus::PAID, 'total_amount' => 30000]);
+        $order->items()->create(['product_id' => $paid->id, 'quantity' => 1, 'price' => 30000, 'discount' => 0]);
+        $this->payment($order, 30000);
+
+        $order = $this->save($order, [...$this->rows($order), $this->giftRow($gift)]);
+
+        $row = $order->items->firstWhere('product_id', $gift->id);
+        $this->assertTrue((bool) $row->is_gift);
+        $this->assertNull($row->promotion_id);
+        $this->assertSame(0.0, (float) $row->price);
+        $this->assertSame(0.0, (float) $row->discount);
+        $this->assertSame(30000.0, (float) $order->total_amount, 'итог не изменился, доплаты нет');
+        $this->assertSame(99.0, $this->stockOf($gift), 'остаток списан как у подарка акции');
+        $note = $order->history()->where('description', 'like', 'Подарок от магазина:%')->first();
+        $this->assertNotNull($note);
+        $this->assertStringContainsString('Причина: Компенсация за задержку', $note->description);
+        $this->assertSame('settled', app(OrderPaymentBalance::class)->forOrder($order)['state']);
+    }
+
+    public function test_shop_gift_does_not_count_for_free_shipping_and_takes_no_discounts(): void
+    {
+        FreeShippingRule::create(['name' => 'ES gift rule', 'is_active' => true, 'priority' => 0, 'min_order_amount' => 5000]);
+        app(\App\Services\Delivery\FreeShippingService::class)->flushCache();
+        $paid = $this->product(3000);
+        $gift = $this->product(4000, 500);
+        $promo = $this->promo('percentage', 10);
+        $order = $this->order(['delivery_cost' => 500, 'total_amount' => 3500, 'promo_code_id' => $promo->id]);
+        $order->items()->create(['product_id' => $paid->id, 'quantity' => 1, 'price' => 3000, 'discount' => 0]);
+
+        $order = $this->save($order, [...$this->rows($order), $this->giftRow($gift)]);
+
+        $this->assertSame(500.0, (float) $order->delivery_cost, 'подарок не набирает порог бесплатной доставки');
+        $this->assertSame(0.0, (float) $order->items->firstWhere('product_id', $gift->id)->price);
+        $this->assertSame(3500.0, (float) $order->total_amount);
+    }
+
+    public function test_shop_gift_without_a_reason_is_refused_and_nothing_changes(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $paid = $this->product(1000);
+        $gift = $this->product(500);
+        $order = $this->order(['total_amount' => 1000]);
+        $order->items()->create(['product_id' => $paid->id, 'quantity' => 1, 'price' => 1000, 'discount' => 0]);
+
+        foreach (['', '   '] as $reason) {
+            $this->putJson('/api/orders/'.$order->id, ['items' => [...$this->rows($order), $this->giftRow($gift, 1, $reason)]])
+                ->assertStatus(422)
+                ->assertJsonPath('message', 'Укажите причину подарка: она попадёт в историю заказа.');
+        }
+
+        $this->assertSame(1, $order->items()->count());
+        $this->assertSame(100.0, $this->stockOf($gift));
+    }
+
+    public function test_shop_gift_is_refused_when_there_is_not_enough_stock(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $paid = $this->product(1000);
+        $gift = $this->product(500);
+        Product::query()->whereKey($gift->id)->update(['stock_quantity' => 1]);
+        $order = $this->order(['total_amount' => 1000]);
+        $order->items()->create(['product_id' => $paid->id, 'quantity' => 1, 'price' => 1000, 'discount' => 0]);
+
+        $response = $this->putJson('/api/orders/'.$order->id, ['items' => [...$this->rows($order), $this->giftRow($gift, 2)]]);
+
+        $response->assertStatus(422);
+        $this->assertStringContainsString('нет в наличии', $response->json('message'));
+        $this->assertSame(1, $order->items()->count());
+        $this->assertSame(1.0, $this->stockOf($gift));
+    }
+
+    public function test_shop_gift_quantity_change_adjusts_stock_by_the_difference(): void
+    {
+        $paid = $this->product(1000);
+        $gift = $this->product(500);
+        $order = $this->save($this->order(), [['product_id' => $paid->id, 'quantity' => 1, 'price' => 1000], $this->giftRow($gift, 2)]);
+        $this->assertSame(98.0, $this->stockOf($gift));
+        $rows = array_map(fn ($row) => $row['is_gift'] ? [...$row, 'quantity' => 3] : $row, $this->rows($order));
+
+        $order = $this->save($order, $rows);
+        $this->assertSame(97.0, $this->stockOf($gift));
+
+        $rows = array_map(fn ($row) => $row['is_gift'] ? [...$row, 'quantity' => 1] : $row, $this->rows($order));
+        $this->save($order, $rows);
+        $this->assertSame(99.0, $this->stockOf($gift));
+    }
+
+    public function test_removing_a_shop_gift_returns_the_stock_and_logs_it(): void
+    {
+        $paid = $this->product(1000);
+        $gift = $this->product(500);
+        $order = $this->save($this->order(), [['product_id' => $paid->id, 'quantity' => 1, 'price' => 1000], $this->giftRow($gift, 2)]);
+        $this->assertSame(98.0, $this->stockOf($gift));
+
+        $order = $this->save($order, array_values(array_filter($this->rows($order), fn ($row) => ! $row['is_gift'])));
+
+        $this->assertSame(1, $order->items->count());
+        $this->assertSame(100.0, $this->stockOf($gift));
+        $this->assertTrue($order->history()->where('description', 'like', 'Подарок от магазина удалён%')->exists());
+    }
+
+    public function test_turning_a_shop_gift_into_a_paid_line_prices_it_from_the_catalog_and_returns_stock(): void
+    {
+        $paid = $this->product(1000);
+        $gift = $this->product(500, 100);
+        $order = $this->save($this->order(), [['product_id' => $paid->id, 'quantity' => 1, 'price' => 1000], $this->giftRow($gift)]);
+        $this->assertSame(1000.0, (float) $order->total_amount);
+
+        $rows = array_map(fn ($row) => $row['is_gift'] ? [...$row, 'is_gift' => false, 'price' => 500.0] : $row, $this->rows($order));
+        $order = $this->save($order, $rows);
+
+        $row = $order->items->firstWhere('product_id', $gift->id);
+        $this->assertFalse((bool) $row->is_gift);
+        $this->assertSame(400.0, (float) $row->price, 'каталожная цена со скидкой товара');
+        $this->assertSame(1400.0, (float) $order->total_amount);
+        $this->assertSame(100.0, $this->stockOf($gift));
+    }
+
+    public function test_an_existing_paid_line_can_be_turned_into_a_gift_with_a_reason(): void
+    {
+        $a = $this->product(1000);
+        $b = $this->product(700);
+        $order = $this->save($this->order(), [['product_id' => $a->id, 'quantity' => 1, 'price' => 1000], ['product_id' => $b->id, 'quantity' => 1, 'price' => 700]]);
+
+        $rows = array_map(fn ($row) => $row['product_id'] === $b->id ? [...$row, 'is_gift' => true, 'gift_reason' => 'Бракованный товар, заменили'] : $row, $this->rows($order));
+        $order = $this->save($order, $rows);
+
+        $this->assertTrue((bool) $order->items->firstWhere('product_id', $b->id)->is_gift);
+        $this->assertSame(1000.0, (float) $order->total_amount);
+        $this->assertSame(99.0, $this->stockOf($b));
+    }
+
+    public function test_promotion_gift_cannot_be_turned_paid_and_its_removal_leaves_stock_alone(): void
+    {
+        $paid = $this->product(1000);
+        $gift = $this->product(500);
+        $order = $this->order();
+        $order->items()->create(['product_id' => $paid->id, 'quantity' => 1, 'price' => 1000, 'discount' => 0]);
+        $promoGift = $order->items()->create(['product_id' => $gift->id, 'quantity' => 1, 'price' => 0, 'discount' => 0, 'is_gift' => true, 'promotion_id' => null]);
+        // Подарок акции: привязан к акции (подарок без акции считался бы подарком от магазина).
+        $promotionId = \Illuminate\Support\Facades\DB::table('promotions')->insertGetId([
+            'name' => 'ES promo '.uniqid(), 'min_purchase_amount' => 0, 'is_active' => 1, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $promoGift->update(['promotion_id' => $promotionId]);
+
+        $order = $this->save($order, [...array_map(fn ($row) => $row['is_gift'] ? [...$row, 'is_gift' => false, 'price' => 500.0] : $row, $this->rows($order))]);
+        $this->assertTrue((bool) $order->items->firstWhere('product_id', $gift->id)->is_gift, 'подарок акции остаётся подарком');
+        $this->assertSame(0.0, (float) $order->items->firstWhere('product_id', $gift->id)->price);
+
+        $order = $this->save($order, array_values(array_filter($this->rows($order), fn ($row) => ! $row['is_gift'])));
+        $this->assertSame(100.0, $this->stockOf($gift), 'остаток подарка акции не трогаем');
+    }
+
+    public function test_gift_of_a_product_already_in_the_order_is_a_separate_row(): void
+    {
+        $product = $this->product(1000);
+        $order = $this->save($this->order(), [['product_id' => $product->id, 'quantity' => 1, 'price' => 1000]]);
+
+        $order = $this->save($order, [...$this->rows($order), $this->giftRow($product)]);
+
+        $this->assertSame(2, $order->items->count());
+        $this->assertSame(1000.0, (float) $order->total_amount);
+        $this->assertSame(1, $order->items->where('is_gift', true)->count());
+    }
+
+    public function test_shipped_order_refuses_a_gift_and_a_gift_flag_flip(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $paid = $this->product(1000);
+        $gift = $this->product(500);
+        $order = $this->order(['status' => OrderStatus::SHIPPED, 'total_amount' => 1000]);
+        $row = $order->items()->create(['product_id' => $paid->id, 'quantity' => 1, 'price' => 1000, 'discount' => 0]);
+
+        $this->putJson('/api/orders/'.$order->id, ['items' => [$this->rows($order)[0], $this->giftRow($gift)]])
+            ->assertStatus(422)->assertJsonPath('message', OrderUpdateService::COMPOSITION_LOCKED_MESSAGE);
+
+        $this->putJson('/api/orders/'.$order->id, ['items' => [[...$this->rows($order)[0], 'is_gift' => true, 'gift_reason' => 'x']]])
+            ->assertStatus(422)->assertJsonPath('message', OrderUpdateService::COMPOSITION_LOCKED_MESSAGE);
+
+        $this->assertFalse((bool) $row->fresh()->is_gift);
+        $this->assertSame(100.0, $this->stockOf($gift));
+    }
 }

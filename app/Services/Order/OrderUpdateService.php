@@ -549,34 +549,7 @@ class OrderUpdateService
         // и узнаём по id; без id (старая админка) — по товару и модификации. Так подарок и платная
         // позиция одного товара не путаются, а признак подарка и промо-акция не теряются.
         $previous = $order->items()->get();
-        $previousById = $previous->keyBy('id');
         $consumed = [];
-
-        $takeExisting = function (array $item, $variantId) use ($previous, $previousById, &$consumed) {
-            $productId = (int) ($item['product_id'] ?? 0);
-            $variant = (int) ($variantId ?? 0);
-
-            $sameItem = fn ($row) => ! isset($consumed[$row->id])
-                && (int) ($row->product_id ?? 0) === $productId
-                && (int) ($row->product_variant_id ?? 0) === $variant
-                // Импортированные позиции без товара различаются артикулом и названием.
-                && ($productId !== 0
-                    || ((string) $row->legacy_sku === (string) ($item['legacy_sku'] ?? '')
-                        && (string) $row->legacy_name === (string) ($item['legacy_name'] ?? '')));
-
-            if (! empty($item['id'])) {
-                $row = $previousById->get((int) $item['id']);
-                // Строку с другим товаром считаем новой позицией (замена товара), а не правкой прежней.
-                return $row && $sameItem($row) ? $row : null;
-            }
-
-            $row = $previous->first(fn ($candidate) => ! $candidate->is_gift && $sameItem($candidate));
-            if (! $row && (float) ($item['price'] ?? 0) < 0.01) {
-                $row = $previous->first(fn ($candidate) => $candidate->is_gift && $sameItem($candidate));
-            }
-
-            return $row;
-        };
 
         $newCatalogItemIds = [];
 
@@ -585,14 +558,35 @@ class OrderUpdateService
             $price = $item['price'];
             $discount = 0.0;
 
-            $existing = $takeExisting($item, $variantId);
+            $existing = $this->matchPreviousItem($previous, $item, $variantId, $consumed);
+            $wantGift = array_key_exists('is_gift', $item) ? (bool) $item['is_gift'] : null;
+            $giftReason = trim((string) ($item['gift_reason'] ?? ''));
+            $quantity = (int) $item['quantity'];
+
             if ($existing) {
                 $consumed[$existing->id] = true;
-                $isGift = array_key_exists('is_gift', $item) ? (bool) $item['is_gift'] : (bool) $existing->is_gift;
+                $wasGift = (bool) $existing->is_gift;
+                $isPromoGift = $wasGift && $existing->promotion_id !== null;
+                // Подарок акции остаётся подарком, что бы ни прислала админка: им управляет акция.
+                $isGift = $isPromoGift ? true : ($wantGift ?? $wasGift);
+                $catalogPriced = false;
+                $promotionId = $isGift ? $existing->promotion_id : null;
 
                 if ($isGift) {
                     // Подарок остаётся подарком: 0 ₽, без скидок, с привязкой к акции.
                     $price = 0;
+                    if (! $isPromoGift) {
+                        // Подарок от магазина: остаток списывается по разнице количества (для нового подарка полностью).
+                        $this->adjustShopGiftStock($existing->product_id, $existing->product_variant_id, $quantity - ($wasGift ? (int) $existing->quantity : 0));
+                        if (! $wasGift) {
+                            $this->logShopGift($order, $existing->product_id, $variantId, $quantity, $giftReason, 'Подарок от магазина');
+                        }
+                    }
+                } elseif ($wasGift) {
+                    // Подарок от магазина снят: позиция снова платная по каталожной цене, остаток возвращается.
+                    $this->adjustShopGiftStock($existing->product_id, $existing->product_variant_id, -(int) $existing->quantity);
+                    [$price, $discount, $catalogPriced] = $this->autoDiscountForNewItem($order, (int) $existing->product_id, $variantId, $price);
+                    $this->logShopGift($order, $existing->product_id, $variantId, (int) $existing->quantity, '', 'Подарок от магазина снят, позиция платная');
                 } elseif (abs((float) $existing->price - (float) $price) < 0.01) {
                     // Прежняя позиция: скидку не теряем, пока цена не менялась.
                     $discount = (float) $existing->discount;
@@ -602,12 +596,38 @@ class OrderUpdateService
                     'color_id' => $item['color_id'] ?? null,
                     'legacy_sku' => $item['legacy_sku'] ?? null,
                     'legacy_name' => $item['legacy_name'] ?? null,
-                    'quantity' => $item['quantity'],
+                    'quantity' => $quantity,
                     'price' => $price,
                     'discount' => $isGift ? 0 : $discount,
                     'is_gift' => $isGift,
-                    'promotion_id' => $isGift ? $existing->promotion_id : null,
+                    'promotion_id' => $promotionId,
                 ]);
+
+                if ($catalogPriced) {
+                    $newCatalogItemIds[] = $existing->id;
+                }
+
+                continue;
+            }
+
+            if ($wantGift && ! empty($item['product_id'])) {
+                // Новая подарочная позиция от магазина: 0 ₽, вне скидок и порога бесплатной доставки.
+                // Причину и остаток проверяет shopGiftProblem до записи; здесь защита для прямых вызовов сервиса.
+                if ($giftReason === '') {
+                    throw new \InvalidArgumentException('Укажите причину подарка.');
+                }
+                $order->items()->create([
+                    'product_id' => $item['product_id'],
+                    'product_variant_id' => $variantId,
+                    'color_id' => $item['color_id'] ?? null,
+                    'quantity' => $quantity,
+                    'price' => 0,
+                    'discount' => 0,
+                    'is_gift' => true,
+                    'promotion_id' => null,
+                ]);
+                $this->adjustShopGiftStock((int) $item['product_id'], $variantId ? (int) $variantId : null, $quantity);
+                $this->logShopGift($order, (int) $item['product_id'], $variantId, $quantity, $giftReason, 'Подарок от магазина');
 
                 continue;
             }
@@ -627,7 +647,7 @@ class OrderUpdateService
                 'color_id' => $item['color_id'] ?? null,
                 'legacy_sku' => $item['legacy_sku'] ?? null,
                 'legacy_name' => $item['legacy_name'] ?? null,
-                'quantity' => $item['quantity'],
+                'quantity' => $quantity,
                 'price' => $price,
                 'discount' => $discount,
             ]);
@@ -642,11 +662,140 @@ class OrderUpdateService
         // Строки, которых нет в новом списке, удаляются.
         foreach ($previous as $row) {
             if (! isset($consumed[$row->id])) {
+                if ($row->is_gift && $row->promotion_id === null && $row->product_id) {
+                    $this->adjustShopGiftStock($row->product_id, $row->product_variant_id, -(int) $row->quantity);
+                    $this->logShopGift($order, $row->product_id, $row->product_variant_id, (int) $row->quantity, '', 'Подарок от магазина удалён');
+                }
                 $row->delete();
             }
         }
 
         app(OrderRecalculationService::class)->afterItemsEdit($order, $newCatalogItemIds);
+    }
+
+    /**
+     * Прежняя строка заказа для позиции из запроса: по id строки (так различаются подарок и платная позиция
+     * одного товара), а без id (старая админка) по товару и модификации.
+     *
+     * @param  \Illuminate\Support\Collection  $previous  строки заказа до правки
+     * @param  array<int,bool>  $consumed  id строк, уже сопоставленных другими позициями запроса
+     */
+    private function matchPreviousItem($previous, array $item, $variantId, array $consumed): ?\App\Models\OrderItem
+    {
+        $productId = (int) ($item['product_id'] ?? 0);
+        $variant = (int) ($variantId ?? 0);
+
+        $sameItem = fn ($row) => ! isset($consumed[$row->id])
+            && (int) ($row->product_id ?? 0) === $productId
+            && (int) ($row->product_variant_id ?? 0) === $variant
+            // Импортированные позиции без товара различаются артикулом и названием.
+            && ($productId !== 0
+                || ((string) $row->legacy_sku === (string) ($item['legacy_sku'] ?? '')
+                    && (string) $row->legacy_name === (string) ($item['legacy_name'] ?? '')));
+
+        if (! empty($item['id'])) {
+            $row = $previous->firstWhere('id', (int) $item['id']);
+
+            // Строку с другим товаром считаем новой позицией (замена товара), а не правкой прежней.
+            return $row && $sameItem($row) ? $row : null;
+        }
+
+        $row = $previous->first(fn ($candidate) => ! $candidate->is_gift && $sameItem($candidate));
+        if (! $row && (float) ($item['price'] ?? 0) < 0.01) {
+            $row = $previous->first(fn ($candidate) => $candidate->is_gift && $sameItem($candidate));
+        }
+
+        return $row;
+    }
+
+    /**
+     * Что мешает сохранить подарки от магазина в этом списке позиций: нет причины или не хватает остатка.
+     * Подарок от магазина — строка с is_gift и без акции. Проверяется до записи, чтобы менеджер получил
+     * понятный отказ (422), а не общую ошибку сохранения.
+     */
+    public function shopGiftProblem(Order $order, array $items): ?string
+    {
+        $previous = $order->items()->get();
+        $consumed = [];
+        $need = [];
+
+        foreach ($items as $item) {
+            if (! is_array($item) || empty($item['product_id']) || (int) ($item['quantity'] ?? 0) < 1) {
+                continue;
+            }
+            $variantId = $item['product_variant_id'] ?? $item['variant_id'] ?? null;
+            $existing = $this->matchPreviousItem($previous, $item, $variantId, $consumed);
+            if ($existing) {
+                $consumed[$existing->id] = true;
+                if ($existing->is_gift && $existing->promotion_id !== null) {
+                    continue;
+                }
+            }
+
+            $wasGift = $existing && $existing->is_gift;
+            $wantGift = array_key_exists('is_gift', $item) ? (bool) $item['is_gift'] : $wasGift;
+            if (! $wantGift) {
+                continue;
+            }
+
+            $quantity = (int) $item['quantity'];
+            if (! $wasGift && trim((string) ($item['gift_reason'] ?? '')) === '') {
+                return 'Укажите причину подарка: она попадёт в историю заказа.';
+            }
+
+            $extra = $wasGift ? max(0, $quantity - (int) $existing->quantity) : $quantity;
+            if ($extra > 0) {
+                $key = (int) $item['product_id'].'|'.(int) $variantId;
+                $need[$key] = ($need[$key] ?? ['product' => (int) $item['product_id'], 'variant' => $variantId ? (int) $variantId : null, 'qty' => 0]);
+                $need[$key]['qty'] += $extra;
+            }
+        }
+
+        foreach ($need as $row) {
+            $model = $row['variant'] ? \App\Models\ProductVariant::find($row['variant']) : \App\Models\Product::find($row['product']);
+            $stock = $model?->stock_quantity;
+            if ($model && $stock !== null && $stock !== '' && (float) $stock < $row['qty']) {
+                return 'Подарка «'.$this->itemTitle($row['product'], $row['variant']).'» нет в наличии: на сайте '
+                    .rtrim(rtrim(number_format((float) $stock, 2, '.', ''), '0'), '.').', нужно '.$row['qty'].'.';
+            }
+        }
+
+        return null;
+    }
+
+    /** Списать остаток подарка (положительное число) или вернуть его (отрицательное): так же, как у подарка акции. */
+    private function adjustShopGiftStock(?int $productId, ?int $variantId, int $writeOff): void
+    {
+        if ($writeOff === 0 || ! $productId) {
+            return;
+        }
+
+        $query = $variantId
+            ? \App\Models\ProductVariant::query()->whereKey($variantId)
+            : \App\Models\Product::query()->whereKey($productId);
+        // Пустой остаток означает «не ведётся»: его не трогаем.
+        $query = $query->whereNotNull('stock_quantity');
+
+        $writeOff > 0 ? $query->decrement('stock_quantity', $writeOff) : $query->increment('stock_quantity', -$writeOff);
+    }
+
+    private function logShopGift(Order $order, ?int $productId, $variantId, int $quantity, string $reason, string $what): void
+    {
+        $text = $what.': '.$this->itemTitle($productId, $variantId ? (int) $variantId : null).' (x'.$quantity.')';
+        if ($reason !== '') {
+            $text .= '. Причина: '.$reason;
+        }
+        $this->historyService->logNote($order, $text);
+    }
+
+    private function itemTitle(?int $productId, ?int $variantId): string
+    {
+        $name = $productId ? (string) \App\Models\Product::query()->whereKey($productId)->value('name') : '';
+        $variant = $variantId ? (string) \App\Models\ProductVariant::query()->whereKey($variantId)->value('name') : '';
+
+        $title = $name !== '' ? $name : 'товар #'.$productId;
+
+        return $variant !== '' ? $title.' ('.$variant.')' : $title;
     }
 
     /**
@@ -1129,7 +1278,18 @@ class OrderUpdateService
             return false;
         }
 
-        $current = $order->items()->get()
+        // Пометка «подарок» у прежней строки изменилась: это тоже правка состава.
+        $currentRows = $order->items()->get();
+        foreach ($items as $row) {
+            if (is_array($row) && ! empty($row['id']) && array_key_exists('is_gift', $row)) {
+                $existing = $currentRows->firstWhere('id', (int) $row['id']);
+                if ($existing && (bool) $row['is_gift'] !== (bool) $existing->is_gift) {
+                    return true;
+                }
+            }
+        }
+
+        $current = $currentRows
             ->map(fn ($item) => $signature([
                 'product_id' => $item->product_id,
                 'legacy_sku' => $item->legacy_sku,

@@ -5,6 +5,7 @@ namespace App\Services\Notifications;
 use App\Models\Client;
 use App\Models\GiftCard\GiftCard;
 use App\Models\Order;
+use App\Models\PaymentRefund;
 use Illuminate\Support\Facades\Log;
 
 class OrderNotificationService
@@ -68,6 +69,47 @@ class OrderNotificationService
         }
 
         Log::info('Order paid notifications queued', ['order_id' => $order->id, 'client_id' => $order->client_id]);
+    }
+
+    /**
+     * Сообщение «Мы вернули деньги»: по одному на возврат и канал (ключ — номер записи возврата),
+     * поэтому повтор вебхука провайдера второго сообщения не создаёт.
+     */
+    public function notifyOrderRefunded(Order $order, PaymentRefund $refund): void
+    {
+        if (! config('order_notifications.refund.enabled', true) || (float) $refund->amount <= 0) {
+            return;
+        }
+
+        $content = $this->orderMessageBuilder->buildOrderRefunded($order, (float) $refund->amount);
+
+        foreach ($this->customerChannelResolver->resolve($order->client, $order->email) as $recipient) {
+            $data = [
+                'type' => 'order_refund',
+                'order_id' => $order->id,
+                'view_token' => $order->view_token,
+                'subject' => $content['subject'],
+                'mirror_conversation' => [
+                    'source' => $recipient['source'],
+                    'external_id' => $recipient['recipient_id'],
+                    'client_id' => $order->client_id,
+                ],
+            ];
+            if ($recipient['channel'] === 'email') {
+                $data['html'] = $content['html'];
+            }
+
+            $this->transactionalNotificationDispatcher->dispatch(
+                'order_refund',
+                'payment_refund',
+                (int) $refund->id,
+                $recipient,
+                OrderMessageText::forChannel($recipient['channel'], $content['message']),
+                $data,
+            );
+        }
+
+        Log::info('Order refund notifications queued', ['order_id' => $order->id, 'refund_id' => $refund->id]);
     }
 
     public function shouldNotifyPaid(Order $order): bool
