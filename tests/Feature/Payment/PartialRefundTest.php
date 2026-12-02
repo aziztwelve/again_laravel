@@ -1,0 +1,279 @@
+<?php
+
+namespace Tests\Feature\Payment;
+
+use App\Enums\OrderStatus;
+use App\Enums\PaymentStatus;
+use App\Models\Order;
+use App\Models\Payment;
+use App\Models\PaymentRefund;
+use App\Models\User;
+use App\Services\Order\OrderPaymentBalance;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Http;
+use Laravel\Sanctum\Sanctum;
+use Tests\TestCase;
+
+/**
+ * Частичный возврат из карточки заказа (docs/tasks/order-edit-scenarios.md, п. 3.3):
+ * CloudPayments через API, остальные провайдеры — отметка возврата, сделанного в кабинете.
+ * Нужна БД — запускать на серверной копии.
+ */
+class PartialRefundTest extends TestCase
+{
+    use DatabaseTransactions;
+
+    private const SECRET = 'test-secret';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        config([
+            'payment.providers.cloudpayment.enabled' => true,
+            'payment.providers.cloudpayment.public_id' => 'pk_test_terminal',
+            'payment.providers.cloudpayment.api_secret' => self::SECRET,
+            'payment.providers.cloudpayment.api_url' => 'https://api.cloudpayments.ru',
+        ]);
+        // Сервис платежей собирается один раз из config: пересобираем с тестовыми настройками.
+        app()->forgetInstance('payment');
+        Sanctum::actingAs(User::factory()->create());
+    }
+
+    private function paidOrder(float $total, string $provider = 'cloudpayment', ?float $paid = null): array
+    {
+        $order = Order::factory()->create([
+            'status' => OrderStatus::PROCESSING,
+            'payment_status' => PaymentStatus::PAID,
+            'total_amount' => $total,
+        ]);
+        $payment = Payment::create([
+            'order_id' => $order->id, 'provider' => $provider, 'amount' => $paid ?? $total, 'currency' => 'RUB',
+            'status' => Payment::STATUS_COMPLETED, 'provider_payment_id' => '9001',
+        ]);
+
+        return [$order, $payment];
+    }
+
+    private function fakeCloudPayments(int $refundTransactionId = 7001): void
+    {
+        Http::fake([
+            'api.cloudpayments.ru/payments/refund' => Http::response([
+                'Success' => true, 'Message' => null, 'Model' => ['TransactionId' => $refundTransactionId],
+            ]),
+        ]);
+    }
+
+    private function webhook(array $payload)
+    {
+        $body = json_encode($payload);
+        $signature = base64_encode(hash_hmac('sha256', $body, self::SECRET, true));
+
+        return $this->call('POST', '/api/webhooks/cloudpayments/refund', [], [], [], [
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_CONTENT_HMAC' => $signature,
+        ], $body);
+    }
+
+    public function test_partial_refund_through_api_keeps_the_payment_paid_and_settles_the_balance(): void
+    {
+        // Сценарий №1: заказ 3000 оплачен, промокод снизил итог до 2750, менеджер возвращает разницу 250.
+        [$order, $payment] = $this->paidOrder(3000);
+        $order->update(['total_amount' => 2750]);
+        $this->fakeCloudPayments();
+
+        $response = $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 250, 'reason' => 'Промокод']);
+
+        $response->assertOk()->assertJsonPath('payment_balance.state', 'settled');
+        Http::assertSent(fn (Request $request) => str_contains($request->url(), '/payments/refund')
+            && (float) $request['Amount'] === 250.0
+            && (string) $request['TransactionId'] === '9001'
+            && $request->hasHeader('X-Request-ID'));
+
+        $payment->refresh();
+        $this->assertSame(Payment::STATUS_COMPLETED, $payment->status, 'частичный возврат не закрывает платёж');
+        $refund = $payment->refunds()->first();
+        $this->assertSame(250.0, (float) $refund->amount);
+        $this->assertSame('cp-7001', $refund->provider_refund_id);
+        $this->assertSame('api', $refund->source);
+        $this->assertSame('Промокод', $refund->reason);
+        $this->assertNotNull($refund->user_id);
+        $this->assertSame(OrderStatus::PROCESSING, $order->fresh()->status, 'статус заказа не меняется');
+        $this->assertSame(PaymentStatus::PAID, $order->fresh()->payment_status);
+        $this->assertTrue($order->history()->where('description', 'like', 'Возврат 250,00 ₽%')->exists());
+    }
+
+    public function test_refund_cannot_exceed_what_is_left_on_the_payment(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        $this->fakeCloudPayments();
+
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 600])->assertOk();
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 600])
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'Сумма возврата больше доступной по платежу: 400,00 ₽.');
+
+        $this->assertSame(600.0, $payment->fresh()->refundedAmount());
+        Http::assertSentCount(1);
+    }
+
+    public function test_refunding_the_rest_marks_the_payment_refunded(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        $this->fakeCloudPayments();
+
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 1000])->assertOk();
+
+        $this->assertSame(Payment::STATUS_REFUNDED, $payment->fresh()->status);
+        $this->assertSame(0.0, $payment->fresh()->refundableAmount());
+    }
+
+    public function test_payment_from_another_order_is_not_found(): void
+    {
+        [, $payment] = $this->paidOrder(1000);
+        $otherOrder = Order::factory()->create(['payment_status' => PaymentStatus::PAID]);
+        $this->fakeCloudPayments();
+
+        $this->postJson("/api/orders/{$otherOrder->id}/refunds", ['payment_id' => $payment->id, 'amount' => 100])->assertNotFound();
+        Http::assertNothingSent();
+    }
+
+    public function test_provider_rejection_records_nothing(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        Http::fake(['api.cloudpayments.ru/payments/refund' => Http::response(['Success' => false, 'Message' => 'Refund not allowed'])]);
+
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 100])
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'Платёжный провайдер отклонил возврат.');
+
+        $this->assertSame(0, PaymentRefund::count());
+    }
+
+    public function test_robokassa_part_is_marked_manually_and_not_sent_to_the_provider(): void
+    {
+        [$order, $payment] = $this->paidOrder(2000, 'robokassa');
+        Http::fake();
+
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 300])
+            ->assertStatus(422)
+            ->assertJsonPath('manual_required', true);
+        Http::assertNothingSent();
+
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 300, 'manual' => true, 'reason' => 'Вернули в кабинете'])
+            ->assertOk()
+            ->assertJsonPath('payment_balance.refunded', 300);
+
+        Http::assertNothingSent();
+        $refund = $payment->refunds()->first();
+        $this->assertSame('manual', $refund->source);
+        $this->assertSame(Payment::STATUS_COMPLETED, $payment->fresh()->status);
+        $this->assertTrue($order->history()->where('description', 'like', '%отмечен вручную%')->exists());
+    }
+
+    public function test_webhook_for_the_refund_made_from_the_admin_does_not_double_it(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        $payment->update(['provider_payment_id' => '9001']);
+        $this->fakeCloudPayments(7001);
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 400])->assertOk();
+
+        $this->webhook(['TransactionId' => 7001, 'PaymentTransactionId' => 9001, 'Amount' => 400, 'Currency' => 'RUB'])
+            ->assertOk()->assertJsonPath('code', 0);
+
+        $this->assertSame(1, $payment->refunds()->count());
+        $this->assertSame(400.0, $payment->fresh()->refundedAmount());
+    }
+
+    public function test_webhook_records_a_refund_made_in_the_provider_cabinet(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        $payment->update(['provider_payment_id' => '9001']);
+
+        $this->webhook(['TransactionId' => 7002, 'PaymentTransactionId' => 9001, 'Amount' => 250, 'Currency' => 'RUB'])->assertOk();
+        $this->webhook(['TransactionId' => 7002, 'PaymentTransactionId' => 9001, 'Amount' => 250, 'Currency' => 'RUB'])->assertOk();
+
+        $this->assertSame(1, $payment->refunds()->count(), 'повтор уведомления не задваивает возврат');
+        $this->assertSame('webhook', $payment->refunds()->first()->source);
+        $this->assertSame(Payment::STATUS_COMPLETED, $payment->fresh()->status);
+
+        $this->webhook(['TransactionId' => 7003, 'PaymentTransactionId' => 9001, 'Amount' => 750, 'Currency' => 'RUB'])->assertOk();
+        $this->assertSame(Payment::STATUS_REFUNDED, $payment->fresh()->status, 'вернулась вся сумма');
+    }
+
+    public function test_webhook_without_a_refund_id_adopts_the_api_record(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        $payment->update(['provider_payment_id' => '9001']);
+        Http::fake(['api.cloudpayments.ru/payments/refund' => Http::response(['Success' => true, 'Model' => []])]);
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 400])->assertOk();
+        $this->assertNull($payment->refunds()->first()->provider_refund_id);
+
+        $this->webhook(['TransactionId' => 7005, 'PaymentTransactionId' => 9001, 'Amount' => 400, 'Currency' => 'RUB'])->assertOk();
+
+        $this->assertSame(1, $payment->refunds()->count());
+        $this->assertSame('cp-7005', $payment->refunds()->first()->provider_refund_id);
+    }
+
+    public function test_cancel_payment_button_returns_only_what_is_left_and_moves_the_order_to_return(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        // Два вызова API подряд: у каждого возврата свой номер транзакции, как у CloudPayments.
+        Http::fake(['api.cloudpayments.ru/payments/refund' => Http::sequence()
+            ->push(['Success' => true, 'Model' => ['TransactionId' => 7010]])
+            ->push(['Success' => true, 'Model' => ['TransactionId' => 7011]])]);
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 250])->assertOk();
+
+        $this->postJson("/api/orders/{$order->id}/refund-payment")->assertOk();
+
+        Http::assertSent(fn (Request $request) => (float) $request['Amount'] === 750.0);
+        $this->assertSame(Payment::STATUS_REFUNDED, $payment->fresh()->status);
+        $this->assertSame(1000.0, $payment->fresh()->refundedAmount());
+        $this->assertSame(OrderStatus::RETURN_PAYMENT, $order->fresh()->status);
+    }
+
+    public function test_repeated_webhook_for_an_already_refunded_payment_does_not_double_the_refund(): void
+    {
+        // Платёж возвращён до учёта частичных возвратов: на нём одна запись legacy на полную сумму.
+        [$order, $payment] = $this->paidOrder(1000);
+        $payment->update(['provider_payment_id' => '9001', 'status' => Payment::STATUS_REFUNDED]);
+        PaymentRefund::create(['payment_id' => $payment->id, 'order_id' => $order->id, 'amount' => 1000, 'source' => 'legacy']);
+
+        $this->webhook(['TransactionId' => 7020, 'PaymentTransactionId' => 9001, 'Amount' => 1000, 'Currency' => 'RUB'])->assertOk();
+
+        $this->assertSame(1, $payment->refunds()->count());
+        $balance = app(OrderPaymentBalance::class)->forOrder($order->fresh());
+        $this->assertSame(1000.0, $balance['refunded']);
+        $this->assertSame(0.0, $balance['net_paid']);
+    }
+
+    public function test_refunded_payment_without_rows_still_counts_as_fully_refunded(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        $payment->update(['status' => Payment::STATUS_REFUNDED]);
+
+        $balance = app(OrderPaymentBalance::class)->forOrder($order->fresh());
+
+        $this->assertSame(1000.0, $balance['refunded']);
+        $this->assertSame(0.0, $balance['net_paid']);
+    }
+
+    public function test_balance_uses_all_payments_and_refunds(): void
+    {
+        // Заказ 5000: оплата 3000 и доплата 2000, потом из второго платежа вернули 500.
+        [$order, $first] = $this->paidOrder(5000, 'cloudpayment', 3000);
+        $second = Payment::create([
+            'order_id' => $order->id, 'provider' => 'cloudpayment', 'amount' => 2000, 'currency' => 'RUB',
+            'status' => Payment::STATUS_COMPLETED, 'provider_payment_id' => '9002',
+        ]);
+        PaymentRefund::create(['payment_id' => $second->id, 'order_id' => $order->id, 'amount' => 500, 'source' => 'manual']);
+
+        $balance = app(OrderPaymentBalance::class)->forOrder($order->fresh());
+
+        $this->assertSame(5000.0, $balance['paid']);
+        $this->assertSame(500.0, $balance['refunded']);
+        $this->assertSame(500.0, $balance['balance'], 'после возврата 500 клиенту снова доплачивать 500');
+        $this->assertSame('to_pay', $balance['state']);
+    }
+}

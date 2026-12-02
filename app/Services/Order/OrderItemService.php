@@ -2,37 +2,32 @@
 
 namespace App\Services\Order;
 
-use App\Enums\OrderStatus;
 use App\Models\Order;
 use Illuminate\Support\Facades\Log;
 
+/**
+ * Явные действия «добавить позицию» и «удалить позицию» (POST/DELETE /orders/{id}/items).
+ *
+ * Админка сохраняет позиции через PUT /orders/{id}; эти методы нужны другим клиентам API и идут
+ * тем же путём: меняют список позиций и отдают его в OrderUpdateService, поэтому автоскидки, промокод,
+ * бесплатная доставка, итог, история и выгрузка в МойСклад работают одинаково (пробел G9).
+ */
 class OrderItemService
 {
-    protected OrderValidationService $validationService;
-    protected OrderCreationService $creationService;
-    protected OrderHistoryService $historyService;
-
     public function __construct(
-        OrderValidationService $validationService,
-        OrderCreationService $creationService,
-        OrderHistoryService $historyService,
-    ) {
-        $this->validationService = $validationService;
-        $this->creationService = $creationService;
-        $this->historyService = $historyService;
-    }
+        protected OrderValidationService $validationService,
+        protected OrderUpdateService $updateService,
+    ) {}
 
     /**
      * Добавить позиции в заказ
      *
-     * @param Order $order
-     * @param array $items
-     * @return array|null ['success' => bool, 'totals' => array|null, 'errors' => array|null]
+     * @return array|null ['success' => bool, 'errors' => array|null]
      */
     public function addItems(Order $order, array $items): ?array
     {
         try {
-            // Валидируем позиции
+            // Проверяем позиции (наличие, активность товара); цены считает общий путь правки заказа.
             $itemsValidation = $this->validationService->validateOrderItems(
                 $items,
                 $order->promoCode,
@@ -40,30 +35,23 @@ class OrderItemService
                 $order->client
             );
 
-            if (!$itemsValidation['valid']) {
+            if (! $itemsValidation['valid']) {
                 return [
                     'success' => false,
-                    'totals' => null,
                     'errors' => $itemsValidation['errors'],
                 ];
             }
 
-            // Добавляем позиции
-            $totals = $this->creationService->createOrderItems(
-                $order,
-                $itemsValidation['validated_items']
-            );
+            $merged = array_merge($this->currentItems($order), array_map(fn (array $item) => [
+                'product_id' => $item['product_id'],
+                'product_variant_id' => $item['product_variant_id'] ?? null,
+                'color_id' => $item['color_id'] ?? null,
+                'quantity' => $item['quantity'],
+                'price' => $item['price'],
+            ], $items));
 
-            // Обновляем суммы заказа
-            $this->creationService->updateOrderTotals($order, $totals);
-
-            // Пишем в историю по каждой добавленной позиции
-            $order->refresh()->load('items.product');
-            $newItems = $order->items
-                ->sortByDesc('id')
-                ->take(count($items));
-            foreach ($newItems as $item) {
-                $this->historyService->logItemAdded($order, $item);
+            if (! $this->updateService->update($order, ['items' => $merged])) {
+                return null;
             }
 
             Log::info('Items added to order', [
@@ -71,11 +59,7 @@ class OrderItemService
                 'items_count' => count($items),
             ]);
 
-            return [
-                'success' => true,
-                'totals' => $totals,
-                'errors' => null,
-            ];
+            return ['success' => true, 'errors' => null];
 
         } catch (\Exception $e) {
             Log::error('Failed to add items to order', [
@@ -89,33 +73,31 @@ class OrderItemService
 
     /**
      * Удалить позицию из заказа
-     *
-     * @param Order $order
-     * @param int $itemId
-     * @return bool
      */
     public function removeItem(Order $order, int $itemId): bool
     {
         try {
-            $item = $order->items()->with('product')->findOrFail($itemId);
+            $current = $this->currentItems($order);
 
-            // Проверяем что это не последняя позиция
-            if ($order->items()->count() === 1) {
+            if (! collect($current)->contains('id', $itemId)) {
+                return false;
+            }
+
+            // Последнюю позицию не удаляем: пустой список общий путь правки игнорирует.
+            if (count($current) === 1) {
                 Log::warning('Cannot remove last item from order', [
                     'order_id' => $order->id,
                     'item_id' => $itemId,
                 ]);
+
                 return false;
             }
 
-            // Пишем в историю до удаления, чтобы данные позиции были доступны
-            $this->historyService->logItemRemoved($order, $item);
+            $remaining = array_values(array_filter($current, fn (array $item) => $item['id'] !== $itemId));
 
-            // Удаляем позицию
-            $item->delete();
-
-            // Пересчитываем итоги
-            $order->updateTotalAmount();
+            if (! $this->updateService->update($order, ['items' => $remaining])) {
+                return false;
+            }
 
             Log::info('Item removed from order', [
                 'order_id' => $order->id,
@@ -136,16 +118,26 @@ class OrderItemService
     }
 
     /**
-     * Проверить можно ли изменять позиции заказа
-     *
-     * @param Order $order
-     * @return bool
+     * Проверить можно ли изменять позиции заказа: единое правило с PUT — «Новый», «Согласован», «В работе».
      */
     public function canModifyItems(Order $order): bool
     {
-        return in_array($order->status, [
-            OrderStatus::NEW,
-            OrderStatus::PROCESSING,
-        ]);
+        return ! $this->updateService->isCompositionLocked($order);
+    }
+
+    /** Позиции заказа в формате, который принимает OrderUpdateService (с id и признаком подарка). */
+    private function currentItems(Order $order): array
+    {
+        return $order->items()->get()->map(fn ($item) => [
+            'id' => $item->id,
+            'product_id' => $item->product_id,
+            'product_variant_id' => $item->product_variant_id,
+            'color_id' => $item->color_id,
+            'legacy_sku' => $item->legacy_sku,
+            'legacy_name' => $item->legacy_name,
+            'quantity' => $item->quantity,
+            'price' => (float) $item->price,
+            'is_gift' => (bool) $item->is_gift,
+        ])->all();
     }
 }

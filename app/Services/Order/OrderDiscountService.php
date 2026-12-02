@@ -543,7 +543,7 @@ class OrderDiscountService
      *
      * Предусловия: позиции уже содержат auto-скидку (item.price/discount после auto).
      */
-    protected function applyManualDiscountsStacked(Order $order): float
+    protected function applyManualDiscountsStacked(Order $order, ?array $onlyItemIds = null): float
     {
         $manualDiscounts = $order->appliedDiscounts()
             ->with(['products:id', 'productVariants:id', 'categories:id'])
@@ -568,6 +568,10 @@ class OrderDiscountService
 
         foreach ($items as $item) {
             if ($item->is_gift || ! $item->product_id) {
+                continue;
+            }
+            // Только указанные позиции (новые после правки состава): прежние не переоцениваем (Q3).
+            if ($onlyItemIds !== null && ! in_array($item->id, $onlyItemIds, true)) {
                 continue;
             }
 
@@ -618,14 +622,212 @@ class OrderDiscountService
             $orderManualTotal += $manualPerUnit * (int) $item->quantity;
         }
 
-        // Записываем pivot.applied_amount.
-        foreach ($perDiscountTotals as $discountId => $total) {
+        // Записываем pivot.applied_amount (при расчёте только по части позиций сумму собирает summarizeFromItems).
+        if ($onlyItemIds === null) {
+            foreach ($perDiscountTotals as $discountId => $total) {
+                $order->appliedDiscounts()->updateExistingPivot($discountId, [
+                    'applied_amount' => round($total, 2),
+                ]);
+            }
+        }
+
+        return round($orderManualTotal, 2);
+    }
+
+    /**
+     * Применить к только что добавленным позициям ручные скидки заказа и промокод.
+     *
+     * Позиции заказа, которые уже были, не трогаются: их цена остаётся прежней (Q3 в
+     * docs/tasks/order-edit-scenarios.md). У новых позиций автоскидка товара уже учтена в цене.
+     * Фиксированный промокод не распространяем: его сумма уже разложена на заказ целиком.
+     *
+     * @param  int[]  $itemIds
+     */
+    public function applyAttachedDiscountsToItems(Order $order, array $itemIds): void
+    {
+        if ($itemIds === []) {
+            return;
+        }
+
+        if ($order->appliedDiscounts()->exists()) {
+            $this->applyManualDiscountsStacked($order, $itemIds);
+        }
+
+        $promoCode = $order->promo_code_id ? PromoCode::find($order->promo_code_id) : null;
+        if (! $promoCode || $promoCode->discount_type === 'fixed') {
+            return;
+        }
+
+        foreach ($order->items()->whereIn('id', $itemIds)->get() as $item) {
+            if ($item->is_gift || ! $item->product_id) {
+                continue;
+            }
+
+            $discountUnit = (float) ($item->discount ?? 0);
+            $hasDiscount = $discountUnit > 0.001;
+            if (! $promoCode->isApplicableToProduct($item->product_id)
+                || ! $promoCode->canApplyToProductWithDiscount($hasDiscount)) {
+                continue;
+            }
+
+            $original = (float) $item->price + $discountUnit;
+            $result = $promoCode->calculateFinalPrice($original, (float) $item->price, $hasDiscount);
+            $final = round((float) $result['final_price'], 2);
+
+            $item->update([
+                'price' => $final,
+                'discount' => round($original - $final, 2),
+            ]);
+        }
+    }
+
+    /**
+     * Пересобрать сводные скидки заказа по фактическим строкам, не меняя цены строк.
+     *
+     * Нужна после правки состава: удалённая позиция уносит с собой свою скидку, а сводные поля
+     * (`total_items_discount`, `total_promo_discount`, `discount_amount`) и суммы ручных скидок
+     * иначе остаются прежними. Скидка строки (`item.discount`) делится на «товарную» (авто + ручные)
+     * и «промокодную» так же, как это делает полный пересчёт.
+     */
+    public function rebuildSummary(Order $order): void
+    {
+        $promoCode = $order->promo_code_id ? PromoCode::find($order->promo_code_id) : null;
+        $manualDiscounts = $order->appliedDiscounts()
+            ->with(['products:id', 'productVariants:id', 'categories:id'])
+            ->get();
+        $items = $order->items()->with(['product.categories', 'order'])->get();
+        $autoDiscountByItem = $this->mapItemAutoDiscount($items);
+        $customerType = $order->client_id
+            ? Discount::CUSTOMER_TYPE_AUTHORIZED
+            : Discount::CUSTOMER_TYPE_GUEST;
+
+        $itemsPart = 0.0;
+        $promoPart = 0.0;
+        $perManual = [];
+        foreach ($manualDiscounts as $discount) {
+            $perManual[$discount->id] = 0.0;
+        }
+
+        foreach ($items as $item) {
+            if ($item->is_gift || ! $item->product_id) {
+                continue;
+            }
+
+            $discountUnit = (float) ($item->discount ?? 0);
+            if ($discountUnit <= 0.001) {
+                continue;
+            }
+            $qty = (int) $item->quantity;
+            $original = (float) $item->price + $discountUnit;
+
+            $autoUnit = min($discountUnit, $this->autoDiscountPerUnit($item, $customerType));
+            $autoDiscountId = $autoDiscountByItem[$item->id] ?? null;
+
+            $manualUnit = 0.0;
+            $manualParts = [];
+            foreach ($manualDiscounts as $discount) {
+                if (! $this->discountAppliesToItem($discount, $item)) {
+                    continue;
+                }
+                if ($autoDiscountId !== null && (int) $discount->id === (int) $autoDiscountId) {
+                    continue;
+                }
+                $delta = $this->calculateDelta($discount, $original, $autoUnit + $manualUnit);
+                if ($delta <= 0) {
+                    continue;
+                }
+                $manualUnit += $delta;
+                $manualParts[$discount->id] = $delta;
+            }
+
+            $promoApplies = $promoCode
+                && $promoCode->isApplicableToProduct($item->product_id)
+                && $promoCode->canApplyToProductWithDiscount(($autoUnit + $manualUnit) > 0.001);
+
+            if (! $promoApplies) {
+                $itemsUnit = $discountUnit;
+            } elseif ($promoCode->discount_behavior === 'replace') {
+                // Промокод заменил товарные скидки на этой позиции: ручные скидки здесь не работают.
+                $itemsUnit = 0.0;
+                $manualParts = [];
+            } else {
+                $itemsUnit = min($discountUnit, $autoUnit + $manualUnit);
+            }
+
+            $itemsPart += $itemsUnit * $qty;
+            $promoPart += ($discountUnit - $itemsUnit) * $qty;
+            foreach ($manualParts as $discountId => $delta) {
+                $perManual[$discountId] += $delta * $qty;
+            }
+        }
+
+        foreach ($perManual as $discountId => $total) {
             $order->appliedDiscounts()->updateExistingPivot($discountId, [
                 'applied_amount' => round($total, 2),
             ]);
         }
 
-        return round($orderManualTotal, 2);
+        $order->total_items_discount = round($itemsPart, 2);
+        $order->total_promo_discount = round($promoPart, 2);
+        $order->discount_amount = round($itemsPart + $promoPart, 2);
+        $order->save();
+
+        if ($promoCode) {
+            $promoCode->usages()
+                ->where('order_id', $order->id)
+                ->update(['discount_amount' => round($promoPart, 2)]);
+        }
+    }
+
+    /**
+     * Снять ручные скидки заказа, которым в заказе больше не к чему применяться
+     * (товар, на который они были выписаны, удалён). Цены остальных строк не меняются.
+     *
+     * @return string[] названия снятых скидок
+     */
+    public function detachInapplicableManualDiscounts(Order $order): array
+    {
+        $manualDiscounts = $order->appliedDiscounts()
+            ->with(['products:id', 'productVariants:id', 'categories:id'])
+            ->get();
+        if ($manualDiscounts->isEmpty()) {
+            return [];
+        }
+
+        $items = $order->items()->with('product.categories')->get()
+            ->filter(fn ($item) => ! $item->is_gift && $item->product_id);
+
+        $detached = [];
+        foreach ($manualDiscounts as $discount) {
+            if ($items->contains(fn ($item) => $this->discountAppliesToItem($discount, $item))) {
+                continue;
+            }
+            $order->appliedDiscounts()->detach($discount->id);
+            $detached[] = (string) $discount->name;
+        }
+
+        if ($detached !== []) {
+            $first = $order->appliedDiscounts()->orderBy('order_applied_discounts.position')->first();
+            $order->applied_discount_id = $first?->id;
+            $order->save();
+        }
+
+        return $detached;
+    }
+
+    /** Автоскидка товара за штуку по текущему каталогу (та же, что при оформлении). */
+    protected function autoDiscountPerUnit(OrderItem $item, string $customerType): float
+    {
+        $model = $item->product_variant_id
+            ? ProductVariant::find($item->product_variant_id)
+            : Product::find($item->product_id);
+        if (! $model) {
+            return 0.0;
+        }
+
+        $this->orderValidationService->applyDiscountToProduct($model, $customerType);
+
+        return (float) ($model->total_discount ?? 0);
     }
 
     /**

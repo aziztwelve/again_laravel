@@ -4,6 +4,7 @@ namespace App\Services\Payment;
 
 use App\DTOs\PaymentDTO;
 use App\Models\Payment;
+use App\Models\PaymentRefund;
 
 class CloudPaymentProvider extends AbstractPaymentProvider
 {
@@ -78,31 +79,43 @@ class CloudPaymentProvider extends AbstractPaymentProvider
 
     public function refundPayment(Payment $payment, ?float $amount = null): bool
     {
+        // Без суммы возвращаем всё, что ещё не возвращено. Частичный возврат оставляет платёж «Оплачен».
+        $amount = round($amount ?? $payment->refundableAmount(), 2);
+        if ($amount < 0.01) {
+            return false;
+        }
+
         $response = $this->makeRequest(
             'post',
             $this->config['api_url'] . '/payments/refund',
             [
                 'TransactionId' => $payment->provider_payment_id,
-                'Amount' => $amount ?? $payment->amount
+                'Amount' => $amount,
             ],
             [
                 'Authorization' => 'Basic ' . base64_encode(
                     $this->config['public_id'] . ':' . $this->config['api_secret']
-                )
+                ),
+                // Повтор того же запроса (обрыв связи, двойной клик) CloudPayments не исполнит второй раз.
+                'X-Request-ID' => 'refund-' . $payment->id . '-' . (int) round($payment->refundedAmount() * 100) . '-' . (int) round($amount * 100),
             ]
         );
 
-        if ($response['Success']) {
-            $payment->update([
-                'status' => Payment::STATUS_REFUNDED,
-                'provider_data' => array_merge(
-                    $payment->provider_data ?? [],
-                    ['refund' => $response]
-                )
-            ]);
-            return true;
+        if (! ($response['Success'] ?? false)) {
+            return false;
         }
 
-        return false;
+        $refundTransactionId = data_get($response, 'Model.TransactionId');
+        app(PaymentRefundService::class)->record(
+            $payment,
+            $amount,
+            PaymentRefund::SOURCE_API,
+            $refundTransactionId ? 'cp-' . $refundTransactionId : null,
+            null,
+            null,
+            ['refund' => $response]
+        );
+
+        return true;
     }
-} 
+}

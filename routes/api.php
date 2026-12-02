@@ -1031,6 +1031,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::put('/{order}/status', [OrderController::class, 'updateStatus'])->name('update-status');
         Route::post('/{order}/cancel', [OrderController::class, 'cancel'])->name('cancel');
         Route::post('/{order}/refund-payment', [OrderController::class, 'refundPayment'])->name('refund-payment');
+        Route::post('/{order}/refunds', [OrderController::class, 'refund'])->name('refunds');
         Route::post('/{order}/items', [OrderController::class, 'addItems'])->name('add-items');
         Route::delete('/{order}/items/{item}', [OrderController::class, 'removeItem'])->name('remove-item');
         Route::post('/{order}/send-email', [OrderController::class, 'sendEmail'])->name('send-email');

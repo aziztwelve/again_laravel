@@ -279,6 +279,8 @@ class OrderUpdateService
             ];
             $this->historyService->logUpdated($order, $originalSnapshot, $updatedSnapshot);
             $this->historyService->logDetails($order, $detailsBefore, $this->historyService->detailsSnapshot($order));
+            // Изменился итог оплаченного заказа: записываем, сколько доплатить или вернуть (деньги не двигаем).
+            app(OrderRecalculationService::class)->logBalanceChange($order, (float) $originalSnapshot['total_amount']);
 
             // Если заказ уже выгружен в МойСклад: полная выгрузка нужна, только когда реально изменилось
             // то, что хранится в документе, — она заодно возвращает туда статус сайта. Если менялись лишь
@@ -543,34 +545,81 @@ class OrderUpdateService
         }
 
         // Позиции, которые уже были в заказе: их цену не пересчитываем (менеджер мог задать её
-        // вручную, а в старых заказах скидка уже могла закончиться).
-        $previous = $order->items()->get()->keyBy(
-            fn ($existing) => ($existing->product_id ?? 0).'|'.($existing->product_variant_id ?? 0)
-        );
+        // вручную, а в старых заказах скидка уже могла закончиться). Старые строки обновляем на месте
+        // и узнаём по id; без id (старая админка) — по товару и модификации. Так подарок и платная
+        // позиция одного товара не путаются, а признак подарка и промо-акция не теряются.
+        $previous = $order->items()->get();
+        $previousById = $previous->keyBy('id');
+        $consumed = [];
 
-        $order->items()->delete();
+        $takeExisting = function (array $item, $variantId) use ($previous, $previousById, &$consumed) {
+            $productId = (int) ($item['product_id'] ?? 0);
+            $variant = (int) ($variantId ?? 0);
 
-        $newItemsDiscount = 0.0;
+            $sameItem = fn ($row) => ! isset($consumed[$row->id])
+                && (int) ($row->product_id ?? 0) === $productId
+                && (int) ($row->product_variant_id ?? 0) === $variant
+                // Импортированные позиции без товара различаются артикулом и названием.
+                && ($productId !== 0
+                    || ((string) $row->legacy_sku === (string) ($item['legacy_sku'] ?? '')
+                        && (string) $row->legacy_name === (string) ($item['legacy_name'] ?? '')));
+
+            if (! empty($item['id'])) {
+                $row = $previousById->get((int) $item['id']);
+                // Строку с другим товаром считаем новой позицией (замена товара), а не правкой прежней.
+                return $row && $sameItem($row) ? $row : null;
+            }
+
+            $row = $previous->first(fn ($candidate) => ! $candidate->is_gift && $sameItem($candidate));
+            if (! $row && (float) ($item['price'] ?? 0) < 0.01) {
+                $row = $previous->first(fn ($candidate) => $candidate->is_gift && $sameItem($candidate));
+            }
+
+            return $row;
+        };
+
+        $newCatalogItemIds = [];
 
         foreach ($valid as $item) {
             $variantId = $item['product_variant_id'] ?? $item['variant_id'] ?? null;
             $price = $item['price'];
             $discount = 0.0;
 
-            $existing = $previous->get(($item['product_id'] ?? 0).'|'.($variantId ?? 0));
+            $existing = $takeExisting($item, $variantId);
             if ($existing) {
-                // Прежняя позиция: скидку не теряем, пока цена не менялась.
-                if (abs((float) $existing->price - (float) $price) < 0.01) {
+                $consumed[$existing->id] = true;
+                $isGift = array_key_exists('is_gift', $item) ? (bool) $item['is_gift'] : (bool) $existing->is_gift;
+
+                if ($isGift) {
+                    // Подарок остаётся подарком: 0 ₽, без скидок, с привязкой к акции.
+                    $price = 0;
+                } elseif (abs((float) $existing->price - (float) $price) < 0.01) {
+                    // Прежняя позиция: скидку не теряем, пока цена не менялась.
                     $discount = (float) $existing->discount;
                 }
-            } elseif (! empty($item['product_id'])) {
-                // Новая позиция: админка присылает полную цену товара, автоскидку товара (как при
-                // оформлении на сайте) применяем здесь, иначе заказ выходит дороже, чем показывает карточка.
-                [$price, $discount] = $this->autoDiscountForNewItem($order, (int) $item['product_id'], $variantId, $price);
-                $newItemsDiscount += $discount * (int) $item['quantity'];
+
+                $existing->update([
+                    'color_id' => $item['color_id'] ?? null,
+                    'legacy_sku' => $item['legacy_sku'] ?? null,
+                    'legacy_name' => $item['legacy_name'] ?? null,
+                    'quantity' => $item['quantity'],
+                    'price' => $price,
+                    'discount' => $isGift ? 0 : $discount,
+                    'is_gift' => $isGift,
+                    'promotion_id' => $isGift ? $existing->promotion_id : null,
+                ]);
+
+                continue;
             }
 
-            $order->items()->create([
+            $catalogPriced = false;
+            if (! empty($item['product_id'])) {
+                // Новая позиция: админка присылает полную цену товара, автоскидку товара (как при
+                // оформлении на сайте) применяем здесь, иначе заказ выходит дороже, чем показывает карточка.
+                [$price, $discount, $catalogPriced] = $this->autoDiscountForNewItem($order, (int) $item['product_id'], $variantId, $price);
+            }
+
+            $created = $order->items()->create([
                 'product_id' => $item['product_id'] ?? null,
                 // В таблице order_items есть только product_variant_id.
                 // Принимаем оба ключа от фронта на случай legacy-кода.
@@ -582,20 +631,22 @@ class OrderUpdateService
                 'price' => $price,
                 'discount' => $discount,
             ]);
+
+            // Ручные скидки заказа и промокод ложатся только на новые позиции с каталожной ценой;
+            // цену, которую менеджер задал сам, не трогаем.
+            if ($catalogPriced) {
+                $newCatalogItemIds[] = $created->id;
+            }
         }
 
-        if ($newItemsDiscount > 0) {
-            // Скидка новых позиций входит в сводные поля заказа (как при создании заказа на сайте).
-            $order->total_items_discount = round((float) $order->total_items_discount + $newItemsDiscount, 2);
-            $order->discount_amount = round((float) $order->discount_amount + $newItemsDiscount, 2);
-            $order->save();
+        // Строки, которых нет в новом списке, удаляются.
+        foreach ($previous as $row) {
+            if (! isset($consumed[$row->id])) {
+                $row->delete();
+            }
         }
 
-        $itemsTotal = $order->items()->where('is_gift', false)->sum(DB::raw('quantity * price'));
-        $delivery   = (float) ($order->delivery_cost ?? 0);
-        $giftCard   = (float) ($order->gift_card_amount ?? 0);
-        $total = max(0, $itemsTotal + $delivery - $giftCard);
-        $order->update(['total_amount' => $total]);
+        app(OrderRecalculationService::class)->afterItemsEdit($order, $newCatalogItemIds);
     }
 
     /**
@@ -604,7 +655,7 @@ class OrderUpdateService
      * Менеджерская цена не трогается: пересчёт идёт, только если админка прислала полную цену товара
      * (тогда ставим цену со скидкой) либо уже цену со скидкой (тогда только фиксируем размер скидки).
      *
-     * @return array{0: float|int|string, 1: float} [цена позиции, скидка на единицу]
+     * @return array{0: float|int|string, 1: float, 2: bool} [цена позиции, скидка на единицу, цена взята из каталога]
      */
     private function autoDiscountForNewItem(Order $order, int $productId, $variantId, $submittedPrice): array
     {
@@ -613,7 +664,7 @@ class OrderUpdateService
                 ? \App\Models\ProductVariant::find($variantId)
                 : \App\Models\Product::find($productId);
             if (! $model) {
-                return [$submittedPrice, 0.0];
+                return [$submittedPrice, 0.0, false];
             }
 
             $base = (float) $model->price;
@@ -624,16 +675,16 @@ class OrderUpdateService
             $this->orderValidationService->applyDiscountToProduct($model, $customerType);
 
             $perUnit = (float) ($model->total_discount ?? 0);
+            $submitted = (float) $submittedPrice;
             if ($perUnit < 0.01) {
-                return [$submittedPrice, 0.0];
+                return [$submittedPrice, 0.0, abs($submitted - $base) < 0.01];
             }
 
-            $submitted = (float) $submittedPrice;
             if (abs($submitted - $base) < 0.01) {
-                return [round((float) $model->price, 2), round($perUnit, 2)];
+                return [round((float) $model->price, 2), round($perUnit, 2), true];
             }
             if (abs($submitted - (float) $model->price) < 0.01) {
-                return [$submittedPrice, round($perUnit, 2)];
+                return [$submittedPrice, round($perUnit, 2), true];
             }
         } catch (\Throwable $exception) {
             Log::warning('OrderUpdate: auto discount for a new item failed, price kept as submitted', [
@@ -643,7 +694,7 @@ class OrderUpdateService
             ]);
         }
 
-        return [$submittedPrice, 0.0];
+        return [$submittedPrice, 0.0, false];
     }
 
     /**
@@ -993,6 +1044,106 @@ class OrderUpdateService
      */
     /** Поля, которые можно менять даже у доставленного заказа. */
     public const COMMENT_FIELDS = ['seller_comment', 'notes'];
+
+    /**
+     * Статусы, с которых состав и сумма заказа не меняются (решение Q4): с «Отгружен» и дальше.
+     * Правка в «Новый», «Согласован», «В работе»; комментарии, менеджер и адрес правятся всегда.
+     */
+    public const COMPOSITION_LOCKED_STATUSES = [
+        OrderStatus::SHIPPED,
+        OrderStatus::DELIVERED,
+        OrderStatus::CANCELLED,
+        OrderStatus::PRODUCT_RETURN,
+        OrderStatus::RETURN_PAYMENT,
+    ];
+
+    public const COMPOSITION_LOCKED_MESSAGE = 'Состав и сумма заказа не меняются со статуса «Отгружен». Верните заказ в работу или оформите новый.';
+
+    /** Закрыт ли состав заказа для правок по его статусу (для явных действий: добавить позицию, скидка). */
+    public function isCompositionLocked(Order $order): bool
+    {
+        return in_array($order->status, self::COMPOSITION_LOCKED_STATUSES, true);
+    }
+
+    /**
+     * Сообщение об отказе, если запрос реально меняет состав или сумму заказа, закрытого для правок.
+     *
+     * Админка шлёт при любом сохранении и позиции, и промокод, и способ доставки, поэтому сравниваем
+     * значения с базой, а не смотрим на наличие ключей: смена статуса «Отгружен» → «Доставлен» не должна
+     * упираться в запрет. Вызывать до записи.
+     */
+    public function compositionLockedReason(Order $order, array $data): ?string
+    {
+        if (! $this->isCompositionLocked($order) || ! $this->changesComposition($order, $data)) {
+            return null;
+        }
+
+        return self::COMPOSITION_LOCKED_MESSAGE;
+    }
+
+    private function changesComposition(Order $order, array $data): bool
+    {
+        if (isset($data['items']) && is_array($data['items']) && $this->itemsDiffer($order, $data['items'])) {
+            return true;
+        }
+
+        if (array_key_exists('promo_code', $data)) {
+            $incoming = trim((string) ($data['promo_code'] ?? ''));
+            $current = $order->promo_code_id ? (string) PromoCode::withTrashed()->whereKey($order->promo_code_id)->value('code') : '';
+            if ($incoming !== $current) {
+                return true;
+            }
+        }
+
+        if (array_key_exists('delivery_cost', $data)
+            && abs(round((float) ($data['delivery_cost'] ?? 0), 2) - round((float) ($order->delivery_cost ?? 0), 2)) >= 0.005) {
+            return true;
+        }
+
+        // Смена способа доставки обнуляет стоимость доставки, то есть меняет итог.
+        return ! empty($data['delivery_method_id'])
+            && (int) $data['delivery_method_id'] !== (int) $order->delivery_method_id;
+    }
+
+    /** Отличается ли присланный список позиций от позиций заказа (товар, модификация, количество, цена). */
+    private function itemsDiffer(Order $order, array $items): bool
+    {
+        $signature = fn (array $row) => implode('|', [
+            (string) (($row['product_id'] ?? null) ?: ($row['legacy_sku'] ?? null) ?: ($row['legacy_name'] ?? '')),
+            (int) ($row['product_variant_id'] ?? $row['variant_id'] ?? 0),
+            (int) ($row['quantity'] ?? 0),
+            number_format((float) ($row['price'] ?? 0), 2, '.', ''),
+        ]);
+
+        $incoming = collect($items)
+            ->filter(fn ($row) => is_array($row)
+                && (! empty($row['product_id']) || ! empty($row['legacy_sku']) || ! empty($row['legacy_name']))
+                && (int) ($row['quantity'] ?? 0) > 0)
+            ->map($signature)
+            ->sort()
+            ->values()
+            ->all();
+
+        // Как и updateOrderItems: пустой или невалидный список позиции не трогает.
+        if ($incoming === []) {
+            return false;
+        }
+
+        $current = $order->items()->get()
+            ->map(fn ($item) => $signature([
+                'product_id' => $item->product_id,
+                'legacy_sku' => $item->legacy_sku,
+                'legacy_name' => $item->legacy_name,
+                'product_variant_id' => $item->product_variant_id,
+                'quantity' => $item->quantity,
+                'price' => $item->price,
+            ]))
+            ->sort()
+            ->values()
+            ->all();
+
+        return $incoming !== $current;
+    }
 
     public function canUpdate(Order $order, array $data = []): bool
     {

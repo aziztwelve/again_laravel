@@ -467,6 +467,9 @@ class OrderController extends Controller
                 422
             );
         }
+        if ($reason = $this->orderUpdateService->compositionLockedReason($order, $data)) {
+            return $this->errorResponse($reason, 422);
+        }
 
         DB::beginTransaction();
 
@@ -476,6 +479,11 @@ class OrderController extends Controller
                 DB::rollBack();
 
                 return $this->errorResponse('Невозможно редактировать заказ в текущем статусе', 422);
+            }
+            if ($reason = $this->orderUpdateService->compositionLockedReason($order, $data)) {
+                DB::rollBack();
+
+                return $this->errorResponse($reason, 422);
             }
             $success = $this->orderUpdateService->update($order, $data);
 
@@ -616,17 +624,19 @@ class OrderController extends Controller
             return $this->errorResponse('Заказ не оплачен — возврат невозможен', 422);
         }
 
+        // Платёж, по которому ещё остались деньги к возврату (часть могла быть возвращена раньше).
         $payment = \App\Models\Payment::where('order_id', $order->id)
             ->where('status', \App\Models\Payment::STATUS_COMPLETED)
-            ->latest()
-            ->first();
+            ->orderByDesc('id')
+            ->get()
+            ->first(fn (\App\Models\Payment $candidate) => $candidate->refundableAmount() > 0);
 
         if (! $payment) {
             return $this->errorResponse('Не найден завершённый платёж для возврата', 422);
         }
 
         try {
-            $success = app('payment')->refundPayment($payment);
+            $success = app('payment')->refundPayment($payment, $payment->refundableAmount());
 
             if (! $success) {
                 return $this->errorResponse('Платёжный провайдер отклонил возврат', 500);
@@ -652,6 +662,65 @@ class OrderController extends Controller
 
             return $this->errorResponse('Ошибка при возврате оплаты: ' . $e->getMessage(), 500);
         }
+    }
+
+    /**
+     * Вернуть часть суммы платежа (кнопка «Вернуть» в блоке «Расчёты»). Деньги двигаются только по
+     * нажатию менеджера, после правки заказа сами не возвращаются (решение Q1).
+     *
+     * С `manual = true` менеджер отмечает возврат, который уже сделан в кабинете провайдера (Q7).
+     * Статус заказа не меняется: полный возврат с переводом в «Возврат оплаты» остаётся у кнопки «Отменить оплату».
+     */
+    public function refund(Request $request, Order $order): JsonResponse
+    {
+        $user = $request->user();
+
+        if (! $this->orderAuthorizationService->canUpdate($user)) {
+            return $this->errorResponse('Доступ запрещён', 403);
+        }
+
+        $data = $request->validate([
+            'payment_id' => 'required|integer',
+            'amount' => 'required|numeric|min:0.01|max:10000000',
+            'reason' => 'nullable|string|max:255',
+            'manual' => 'nullable|boolean',
+        ]);
+
+        $payment = \App\Models\Payment::query()->where('order_id', $order->id)->find($data['payment_id']);
+        if (! $payment) {
+            return $this->errorResponse('Платёж не найден в этом заказе', 404);
+        }
+
+        $service = app(\App\Services\Payment\PaymentRefundService::class);
+
+        try {
+            if (! empty($data['manual'])) {
+                $service->markManual($order, $payment, (float) $data['amount'], $user->id, $data['reason'] ?? null);
+                $message = 'Возврат отмечен выполненным';
+            } else {
+                $service->refundViaApi($order, $payment, (float) $data['amount'], $user->id, $data['reason'] ?? null);
+                $message = 'Возврат выполнен';
+            }
+        } catch (\DomainException $e) {
+            return $this->errorResponse($e->getMessage(), 422, [
+                'manual_required' => $service->mode($payment) === 'manual',
+            ]);
+        } catch (\Exception $e) {
+            Log::error('Failed to refund part of a payment', [
+                'order_id' => $order->id,
+                'payment_id' => $payment->id,
+                'error' => $e->getMessage(),
+            ]);
+
+            return $this->errorResponse('Ошибка при возврате: '.$e->getMessage(), 500);
+        }
+
+        $order->refresh();
+
+        return $this->successResponse($message, [
+            'payment_balance' => app(\App\Services\Order\OrderPaymentBalance::class)->forOrder($order),
+            'refundable_payments' => $service->refundablePayments($order),
+        ]);
     }
 
     /**
@@ -1139,6 +1208,14 @@ class OrderController extends Controller
     {
         $request->validate(['discount_id' => 'required|exists:discounts,id']);
 
+        if ($this->orderUpdateService->isCompositionLocked($order)) {
+            return response()->json([
+                'success' => false,
+                'message' => OrderUpdateService::COMPOSITION_LOCKED_MESSAGE,
+            ], 422);
+        }
+        $totalBefore = (float) $order->total_amount;
+
         $discount = \App\Models\Discount::find($request->discount_id);
         if (! $discount || ! $discount->isValid()) {
             return response()->json(['success' => false, 'message' => 'Скидка недоступна или истекла'], 400);
@@ -1170,6 +1247,7 @@ class OrderController extends Controller
             $service->attach($order, $discount);
 
             $fresh = $order->fresh();
+            app(\App\Services\Order\OrderRecalculationService::class)->logBalanceChange($fresh, $totalBefore);
             app(OrderHistoryService::class)->logUpdated(
                 $order,
                 ['total_amount' => null],
@@ -1199,8 +1277,17 @@ class OrderController extends Controller
      */
     public function removeDiscount(Request $request, Order $order): JsonResponse
     {
+        if ($this->orderUpdateService->isCompositionLocked($order)) {
+            return response()->json([
+                'success' => false,
+                'message' => OrderUpdateService::COMPOSITION_LOCKED_MESSAGE,
+            ], 422);
+        }
+        $totalBefore = (float) $order->total_amount;
+
         try {
             $service = app(\App\Services\Order\OrderDiscountService::class);
+            $recalculation = app(\App\Services\Order\OrderRecalculationService::class);
             $discountId = $request->input('discount_id');
 
             if ($discountId) {
@@ -1211,10 +1298,12 @@ class OrderController extends Controller
                         'message' => 'Скидка не была применена к заказу',
                     ], 404);
                 }
+                $recalculation->logBalanceChange($order->fresh(), $totalBefore);
                 return response()->json(['success' => true, 'message' => 'Скидка снята']);
             }
 
             $service->detachAll($order);
+            $recalculation->logBalanceChange($order->fresh(), $totalBefore);
             return response()->json(['success' => true, 'message' => 'Все скидки сняты']);
         } catch (\Throwable $e) {
             Log::error('removeDiscount failed', [

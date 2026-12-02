@@ -70,6 +70,8 @@ class UpdateOrderRequest extends FormRequest
 
             // Товары
             'items' => 'nullable|array',
+            'items.*.id' => 'nullable|integer',
+            'items.*.is_gift' => 'nullable|boolean',
             'items.*.product_id' => 'required|integer|exists:products,id',
             'items.*.variant_id' => 'nullable|integer',
             'items.*.product_variant_id' => 'nullable|integer',

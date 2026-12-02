@@ -201,13 +201,21 @@ class CloudPaymentsController extends Controller
             return response()->json(['code' => 0]);
         }
 
-        if (! $payment->isRefunded()) {
-            $payment->update([
-                'status' => Payment::STATUS_REFUNDED,
-                'provider_data' => array_merge($payment->provider_data ?? [], [
-                    'refund_webhook' => $request->all(),
-                ]),
-            ]);
+        // Возврат мог пройти из нашей админки (его уже записал ответ API) или в кабинете CloudPayments:
+        // запись идемпотентна по номеру транзакции возврата, сумма берётся из уведомления.
+        // Частичный возврат оставляет платёж «Оплачен», «Возвращён» ставится, когда вернулось всё.
+        $refundTransactionId = (string) $request->input('TransactionId');
+        $refundAmount = round((float) $request->input('Amount', $payment->amount), 2);
+        if ($refundAmount > 0) {
+            app(\App\Services\Payment\PaymentRefundService::class)->record(
+                $payment,
+                $refundAmount,
+                \App\Models\PaymentRefund::SOURCE_WEBHOOK,
+                $refundTransactionId !== '' ? 'cp-'.$refundTransactionId : null,
+                null,
+                null,
+                ['refund_webhook' => $request->all()]
+            );
         }
 
         return response()->json(['code' => 0]);

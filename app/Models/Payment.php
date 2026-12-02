@@ -85,6 +85,28 @@ class Payment extends Model
         return $this->hasMany(PaymentReceipt::class);
     }
 
+    public function refunds(): HasMany
+    {
+        return $this->hasMany(PaymentRefund::class);
+    }
+
+    /** Сколько денег по платежу уже вернули (сумма записей возврата). */
+    public function refundedAmount(): float
+    {
+        return round((float) $this->refunds()->sum('amount'), 2);
+    }
+
+    /** Сколько ещё можно вернуть: сумма платежа минус уже возвращённое. */
+    public function refundableAmount(): float
+    {
+        // «Возвращён» означает, что вернулась вся сумма (так помечали платежи и до учёта частичных возвратов).
+        if ($this->status !== self::STATUS_COMPLETED) {
+            return 0.0;
+        }
+
+        return max(0.0, round((float) $this->amount - $this->refundedAmount(), 2));
+    }
+
     public function isCompleted(): bool
     {
         return $this->status === self::STATUS_COMPLETED;

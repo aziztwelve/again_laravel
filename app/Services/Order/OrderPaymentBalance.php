@@ -1,0 +1,131 @@
+<?php
+
+namespace App\Services\Order;
+
+use App\Enums\OrderStatus;
+use App\Enums\PaymentStatus;
+use App\Models\Order;
+use App\Models\Payment;
+use App\Models\PaymentRefund;
+
+/**
+ * Расчёты по заказу: сколько оплачено, сколько вернули, сколько осталось доплатить или вернуть.
+ *
+ * Деньги здесь не двигаются никогда: сервис только считает. Доплату и возврат выполняет менеджер
+ * кнопкой (решение Q1 в docs/tasks/order-edit-scenarios.md).
+ *
+ * Оплаченное считается по платежам платёжных систем (таблица `payments`): завершённые и возвращённые
+ * минус записи возврата. Если у заказа нет ни одного такого платежа, а статус оплаты «Оплачен», заказ
+ * оплачен вне системы (импорт из InSales, оплата отмечена вручную): считаем его оплаченным на всю сумму,
+ * долга и возврата нет. Иначе у 30 тыс. старых заказов появился бы «долг на всю сумму».
+ */
+class OrderPaymentBalance
+{
+    /** Разница меньше копейки считается нулём. */
+    private const EPSILON = 0.005;
+
+    /**
+     * @return array{
+     *     total: float,
+     *     paid: float,
+     *     refunded: float,
+     *     net_paid: float,
+     *     balance: float|null,
+     *     state: string,
+     *     outside_system: bool
+     * }
+     *   balance > 0 — клиенту доплатить, balance < 0 — клиенту вернуть, 0 — расчёты сошлись, null — оплаты не было.
+     *   state: none | settled | to_pay | to_refund.
+     */
+    public function forOrder(Order $order): array
+    {
+        $total = round((float) $order->total_amount, 2);
+
+        $payments = Payment::query()
+            ->where('order_id', $order->id)
+            ->whereIn('status', [Payment::STATUS_COMPLETED, Payment::STATUS_REFUNDED])
+            ->get(['id', 'amount', 'status']);
+
+        $outside = false;
+        if ($payments->isEmpty()) {
+            if ($order->payment_status !== PaymentStatus::PAID) {
+                return $this->result($total, 0.0, 0.0, null, false);
+            }
+            // Оплачен вне системы: платежей нет, считаем оплаченным на всю сумму.
+            $outside = true;
+            $paid = $total;
+            $refunded = 0.0;
+        } else {
+            $paid = round((float) $payments->sum('amount'), 2);
+            $refundedByPayment = PaymentRefund::query()
+                ->whereIn('payment_id', $payments->pluck('id'))
+                ->selectRaw('payment_id, SUM(amount) as total')
+                ->groupBy('payment_id')
+                ->pluck('total', 'payment_id');
+            // Платёж «Возвращён» вернулся целиком, даже если записи возврата нет (так помечали до учёта частичных).
+            $refunded = round((float) $payments->sum(function (Payment $payment) use ($refundedByPayment) {
+                $rows = (float) ($refundedByPayment[$payment->id] ?? 0);
+
+                // Вернуть больше суммы платежа нельзя: повтор уведомления провайдера не должен удваивать возврат.
+                return $payment->status === Payment::STATUS_REFUNDED
+                    ? (float) $payment->amount
+                    : min($rows, (float) $payment->amount);
+            }), 2);
+        }
+
+        // Отменённый и возвращённый заказ: итог уже не про клиента, «к доплате» тут было бы ложным.
+        if ($this->isClosedWithRefund($order)) {
+            return $this->result($total, $paid, $refunded, null, $outside);
+        }
+
+        $netPaid = round($paid - $refunded, 2);
+        $balance = round($total - $netPaid, 2);
+        if (abs($balance) < self::EPSILON) {
+            $balance = 0.0;
+        }
+
+        return $this->result($total, $paid, $refunded, $balance, $outside);
+    }
+
+    /** Остаток к доплате (0, если доплачивать нечего). */
+    public function amountDue(Order $order): float
+    {
+        $balance = $this->forOrder($order)['balance'];
+
+        return $balance !== null && $balance > 0 ? $balance : 0.0;
+    }
+
+    /** Сколько нужно вернуть клиенту (0, если возвращать нечего). */
+    public function amountToRefund(Order $order): float
+    {
+        $balance = $this->forOrder($order)['balance'];
+
+        return $balance !== null && $balance < 0 ? round(-$balance, 2) : 0.0;
+    }
+
+    private function isClosedWithRefund(Order $order): bool
+    {
+        return $order->payment_status === PaymentStatus::REFUNDED
+            || in_array($order->status, [OrderStatus::CANCELLED, OrderStatus::RETURN_PAYMENT], true);
+    }
+
+    private function result(float $total, float $paid, float $refunded, ?float $balance, bool $outside): array
+    {
+        $state = match (true) {
+            $balance === null => 'none',
+            $balance > 0 => 'to_pay',
+            $balance < 0 => 'to_refund',
+            default => 'settled',
+        };
+
+        return [
+            'total' => $total,
+            'paid' => $paid,
+            'refunded' => $refunded,
+            'net_paid' => round($paid - $refunded, 2),
+            'balance' => $balance,
+            'state' => $state,
+            'outside_system' => $outside,
+        ];
+    }
+}

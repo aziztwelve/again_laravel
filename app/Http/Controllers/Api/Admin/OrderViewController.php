@@ -14,6 +14,9 @@ use App\Services\Order\OrderAuthorizationService;
 use App\Services\Order\OrderCreationService;
 use App\Services\Order\OrderCustomFieldsService;
 use App\Services\Order\OrderDiscountService;
+use App\Services\Order\OrderPaymentBalance;
+use App\Services\Order\OrderUpdateService;
+use App\Services\Payment\PaymentRefundService;
 use App\Services\Delivery\YandexDeliveryService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Response;
@@ -122,6 +125,11 @@ class OrderViewController extends Controller
             'client_stats' => $clientStats,
             'history' => $this->formatHistory($order),
             'payments' => $this->formatPayments($order),
+            // Блок «Расчёты»: оплачено, возвращено, итог, к доплате или к возврату (деньги не двигает).
+            'payment_balance' => app(OrderPaymentBalance::class)->forOrder($order),
+            'refundable_payments' => app(PaymentRefundService::class)->refundablePayments($order),
+            // С «Отгружен» состав и сумма заказа закрыты для правок (решение Q4).
+            'composition_locked' => app(OrderUpdateService::class)->isCompositionLocked($order),
             'tasks' => $this->formatTasks($order),
             'custom_fields' => $this->orderCustomFieldsService->forOrder($order),
             'viewed_products' => [],  // TODO: трекинг просмотров клиента
