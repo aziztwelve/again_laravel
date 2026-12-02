@@ -11,6 +11,10 @@ class Promotion extends Model
 {
     use SoftDeletes;
     use \App\Models\Concerns\NormalizesInclusiveEndDate;
+    use \App\Models\Concerns\SerializesWallClockDates;
+
+    /** Поля, которые отдаются в JSON без часового пояса (см. SerializesWallClockDates). */
+    protected array $wallClockDates = ['starts_at', 'ends_at'];
 
     protected $fillable = [
         'name',

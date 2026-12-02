@@ -16,8 +16,9 @@ class DiscountResource extends JsonResource
             'is_active' => $this->is_active,
             'is_manually_disabled' => $this->is_manually_disabled,
             'customer_type' => $this->customer_type ?? 'all',
-            'starts_at' => $this->starts_at,
-            'ends_at' => $this->ends_at,
+            // Без часового пояса: админка читает дату как календарный день (см. SerializesWallClockDates).
+            'starts_at' => $this->starts_at?->format('Y-m-d\TH:i:s'),
+            'ends_at' => $this->ends_at?->format('Y-m-d\TH:i:s'),
             'starts_at_formatted' => $this->starts_at ? $this->starts_at->format('d.m.Y') : 'Сразу',
             'ends_at_formatted' => $this->ends_at ? $this->ends_at->format('d.m.Y') : 'Бессрочно',
             'is_unlimited' => $this->ends_at === null,

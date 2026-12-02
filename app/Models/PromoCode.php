@@ -15,6 +15,10 @@ class PromoCode extends Model
     use HasFactory;
     use SoftDeletes;
     use \App\Models\Concerns\NormalizesInclusiveEndDate;
+    use \App\Models\Concerns\SerializesWallClockDates;
+
+    /** Поля, которые отдаются в JSON без часового пояса (см. SerializesWallClockDates). */
+    protected array $wallClockDates = ['starts_at', 'expires_at'];
 
     public const CUSTOMER_TYPE_AUTHORIZED = 'authorized';
     public const CUSTOMER_TYPE_GUEST = 'guest';

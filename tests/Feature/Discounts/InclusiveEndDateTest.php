@@ -136,6 +136,43 @@ class InclusiveEndDateTest extends TestCase
         $this->assertSame('2026-09-20 23:59:59', $promo->refresh()->expires_at->format('Y-m-d H:i:s'));
     }
 
+    public function test_dates_are_sent_to_the_admin_without_a_time_zone(): void
+    {
+        // Админка читает дату как календарный день. Если отдать момент в UTC («...T20:59:59Z»), то в браузере
+        // с поясом UTC+5 это уже следующий день, и при сохранении формы дата уезжает вперёд.
+        $promo = $this->promoCode(self::FORM_END);
+        $this->assertSame('2026-09-20T23:59:59', $promo->toArray()['expires_at']);
+        $this->assertSame('2026-09-01T00:00:00', $promo->toArray()['starts_at']);
+        $this->assertSame('2026-09-20T23:59:59', json_decode($promo->toJson(), true)['expires_at']);
+
+        $promotion = Promotion::create([
+            'name' => 'Акция '.uniqid(), 'starts_at' => '2026-09-01T00:00:00.000Z', 'ends_at' => self::FORM_END,
+            'min_purchase_amount' => 0, 'allow_promo_codes' => false, 'is_stackable' => false, 'is_active' => true, 'priority' => 0,
+        ])->refresh();
+        $this->assertSame('2026-09-20T23:59:59', $promotion->toArray()['ends_at']);
+        $this->assertSame('2026-09-01T00:00:00', $promotion->toArray()['starts_at']);
+
+        $discount = Discount::create([
+            'name' => 'Скидка '.uniqid(), 'type' => 'percentage', 'value' => 10, 'is_active' => true,
+            'customer_type' => 'all', 'discount_type' => 'specific', 'starts_at' => '2026-09-01T00:00:00.000Z', 'ends_at' => self::FORM_END,
+        ])->refresh();
+        $resource = json_decode((new \App\Http\Resources\DiscountResource($discount))->toJson(), true);
+        $this->assertSame('2026-09-20T23:59:59', $resource['ends_at']);
+        $this->assertSame('2026-09-01T00:00:00', $resource['starts_at']);
+        $this->assertSame('20.09.2026', $resource['ends_at_formatted']);
+    }
+
+    public function test_unlimited_and_unselected_dates_do_not_break_serialization(): void
+    {
+        $this->assertNull($this->promoCode(null)->toArray()['expires_at']);
+
+        // Запрос выбрал только часть колонок: отсутствующее поле не должно появиться в JSON.
+        $promo = $this->promoCode(self::FORM_END);
+        $partial = PromoCode::query()->select('id', 'code')->find($promo->id)->toArray();
+        $this->assertArrayNotHasKey('expires_at', $partial);
+        $this->assertSame($promo->code, $partial['code']);
+    }
+
     public function test_discount_may_start_and_end_on_the_same_day(): void
     {
         $rules = (new DiscountRequest())->rules();
