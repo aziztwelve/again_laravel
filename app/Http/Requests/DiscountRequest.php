@@ -20,7 +20,7 @@ class DiscountRequest extends FormRequest
             'ends_at' => [
                 'nullable',
                 'date',
-                'after:starts_at',
+                'after_or_equal:starts_at',
                 \Illuminate\Validation\Rule::requiredIf(fn() => !$this->boolean('is_unlimited', false)),
             ],
             'priority' => 'nullable|integer|min:0',
@@ -54,7 +54,7 @@ class DiscountRequest extends FormRequest
             'starts_at.date' => 'Дата начала должна быть корректной датой.',
             'ends_at.required' => 'Укажите дату окончания или включите бессрочную скидку.',
             'ends_at.date' => 'Дата окончания должна быть корректной датой.',
-            'ends_at.after' => 'Дата окончания должна быть позже даты начала.',
+            'ends_at.after_or_equal' => 'Дата окончания должна быть не раньше даты начала.',
             'priority.integer' => 'Приоритет должен быть целым числом.',
             'priority.min' => 'Приоритет не может быть меньше 0.',
             'conditions.array' => 'Условия скидки должны быть массивом.',

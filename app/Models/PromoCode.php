@@ -14,6 +14,7 @@ class PromoCode extends Model
 {
     use HasFactory;
     use SoftDeletes;
+    use \App\Models\Concerns\NormalizesInclusiveEndDate;
 
     public const CUSTOMER_TYPE_AUTHORIZED = 'authorized';
     public const CUSTOMER_TYPE_GUEST = 'guest';
@@ -446,4 +447,11 @@ class PromoCode extends Model
         return $this->starts_at ? $this->starts_at->format('d.m.Y') : 'Сразу';
     }
 
+    /**
+     * Дата окончания без времени действует включительно: 00:00:00 превращается в 23:59:59 этого дня.
+     */
+    public function setExpiresAtAttribute($value): void
+    {
+        $this->attributes['expires_at'] = $this->inclusiveEndDate($value);
+    }
 }

@@ -10,6 +10,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 class Promotion extends Model
 {
     use SoftDeletes;
+    use \App\Models\Concerns\NormalizesInclusiveEndDate;
 
     protected $fillable = [
         'name',
@@ -162,5 +163,13 @@ class Promotion extends Model
         }
 
         return 'active';
+    }
+
+    /**
+     * Дата окончания без времени действует включительно: 00:00:00 превращается в 23:59:59 этого дня.
+     */
+    public function setEndsAtAttribute($value): void
+    {
+        $this->attributes['ends_at'] = $this->inclusiveEndDate($value);
     }
 }

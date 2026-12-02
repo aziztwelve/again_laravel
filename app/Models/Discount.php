@@ -8,6 +8,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 class Discount extends Model
 {
     use SoftDeletes;
+    use \App\Models\Concerns\NormalizesInclusiveEndDate;
 
     public const CUSTOMER_TYPE_AUTHORIZED = 'authorized';
     public const CUSTOMER_TYPE_GUEST = 'guest';
@@ -73,4 +74,11 @@ class Discount extends Model
         return $this->ends_at->format('d.m.Y');
     }
 
+    /**
+     * Дата окончания без времени действует включительно: 00:00:00 превращается в 23:59:59 этого дня.
+     */
+    public function setEndsAtAttribute($value): void
+    {
+        $this->attributes['ends_at'] = $this->inclusiveEndDate($value);
+    }
 }
