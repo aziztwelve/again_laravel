@@ -62,8 +62,9 @@ class OrderDiscountService
      *
      * Auto-скидку формирует {@see OrderValidationService::applyDiscountToProduct}:
      * она мутирует $model->discount_id и $model->total_discount. Мы прогоняем
-     * её повторно по позициям, чтобы получить чистую auto-часть (без manual/promo),
-     * и группируем по discount_id.
+     * её повторно по позициям, чтобы узнать, какая скидка у товара, и группируем
+     * по discount_id. Сумма считается по строке заказа (не больше item.discount),
+     * а не по текущему каталогу.
      */
     public function getAutoDiscountsSummary(Order $order): array
     {
@@ -120,7 +121,13 @@ class OrderDiscountService
                 continue;
             }
 
-            $perDiscount[$discountId]['applied_amount'] += $autoPerUnit * (int) $item->quantity;
+            // Сумму берём из самой строки заказа, а каталог только называет скидку: позиция могла попасть
+            // в заказ по полной цене (старый заказ, ручная цена менеджера), а скидка товара в каталоге с тех пор
+            // могла измениться. Скидка строки включает и ручные скидки с промокодом, поэтому автоскидка
+            // ограничена ею сверху. Строка без скидки оставляет её в списке как «не применена».
+            $lineAutoPerUnit = min($autoPerUnit, max(0.0, (float) ($item->discount ?? 0)));
+
+            $perDiscount[$discountId]['applied_amount'] += $lineAutoPerUnit * (int) $item->quantity;
         }
 
         return array_map(function ($row) {

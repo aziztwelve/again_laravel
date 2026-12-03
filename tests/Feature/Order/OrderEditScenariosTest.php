@@ -739,4 +739,40 @@ class OrderEditScenariosTest extends TestCase
         $this->assertFalse((bool) $row->fresh()->is_gift);
         $this->assertSame(100.0, $this->stockOf($gift));
     }
+
+    // === Сводка автоскидок в карточке заказа ===
+
+    private function autoSummary(Order $order): array
+    {
+        return collect(app(\App\Services\Order\OrderDiscountService::class)->getAutoDiscountsSummary($order->fresh()))
+            ->pluck('applied_amount')->all();
+    }
+
+    public function test_auto_discount_summary_is_zero_for_a_line_at_full_price(): void
+    {
+        $product = $this->product(990, 310);
+        $order = $this->order();
+        // Позиция по полной цене: скидка в каталоге есть, а в заказе её нет.
+        $order->items()->create(['product_id' => $product->id, 'quantity' => 1, 'price' => 990, 'discount' => 0]);
+
+        $this->assertSame([0.0], $this->autoSummary($order), 'скидка показывается как «не применена», а не −310');
+    }
+
+    public function test_auto_discount_summary_follows_the_line_not_the_current_catalog(): void
+    {
+        $product = $this->product(1000, 300);
+        $order = $this->order();
+        // В заказе скидка была 200 ₽, сейчас в каталоге 300 ₽.
+        $order->items()->create(['product_id' => $product->id, 'quantity' => 2, 'price' => 800, 'discount' => 200]);
+
+        $this->assertSame([400.0], $this->autoSummary($order));
+    }
+
+    public function test_auto_discount_summary_for_a_line_with_the_catalog_discount(): void
+    {
+        $product = $this->product(1100, 320);
+        $order = $this->save($this->order(), [['product_id' => $product->id, 'quantity' => 1, 'price' => 1100]]);
+
+        $this->assertSame([320.0], $this->autoSummary($order));
+    }
 }
