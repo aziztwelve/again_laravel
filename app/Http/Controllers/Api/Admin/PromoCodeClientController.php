@@ -91,10 +91,19 @@ class PromoCodeClientController extends Controller
         // Получаем активные промокоды, доступные для клиента. Промокод сегмента виден только его участникам.
         $query = PromoCode::openToClientBySegments((int) $clientId)
             ->where('is_active', true)
-            // Скрытые промокоды (личные, UGC, разовые) в профиле клиентам не показываем
-            ->where(function ($q) {
+            // Скрытые промокоды (личные, UGC, разовые) в профиле клиентам не показываем. Исключение — выданный этому
+            // клиенту промокод на день рождения: письмо о нём ведёт именно в этот раздел, и без этого клиент не видит
+            // ни кода, ни где его взять, хотя при вводе код применяется.
+            ->where(function ($q) use ($clientId) {
                 $q->whereNull('customer_type')
-                    ->orWhere('customer_type', '!=', PromoCode::CUSTOMER_TYPE_HIDDEN);
+                    ->orWhere('customer_type', '!=', PromoCode::CUSTOMER_TYPE_HIDDEN)
+                    ->orWhereExists(function ($issued) use ($clientId) {
+                        $issued->selectRaw('1')
+                            ->from('promo_code_client')
+                            ->whereColumn('promo_code_client.promo_code_id', 'promo_codes.id')
+                            ->where('promo_code_client.client_id', $clientId)
+                            ->where('promo_code_client.birthday_discount', true);
+                    });
             })
             ->where(function ($q) {
                 // Проверка срока действия
