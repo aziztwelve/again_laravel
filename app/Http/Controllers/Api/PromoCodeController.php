@@ -132,6 +132,8 @@ class PromoCodeController extends Controller
             $validated['image'] = $imagePath;
         }
 
+        $validated = $this->alignAppliesToAllProducts($validated);
+
         $promo = PromoCode::create($validated);
 
 
@@ -228,6 +230,8 @@ class PromoCodeController extends Controller
             $validated['image'] = $imagePath;
         }
 
+        $validated = $this->alignAppliesToAllProducts($validated, $promoCode->type, $promoCode->products()->exists());
+
         $promoCode->update($validated);
 
         // Обновляем клиентов
@@ -263,6 +267,35 @@ class PromoCodeController extends Controller
             'message' => 'Промокод обновлён',
             'data' => $promoCode,
         ]);
+    }
+
+    /**
+     * `type` («все товары» / «конкретные») и `applies_to_all_products` исторически дублируют друг друга, а при проверке
+     * промокода «все товары» значит «type = all ИЛИ флаг включён». Форма админки флаг не присылает, поэтому
+     * при смене типа на «конкретные товары» старый флаг оставался включённым, и промокод действовал на все товары
+     * независимо от списка (Promo_BIRTHDAY, irena, doc233). Флаг теперь всегда выводится из типа.
+     *
+     * «Конкретные товары» без единого товара не сохраняем: такой промокод не подошёл бы ни к одному товару.
+     *
+     * @param  array  $validated  проверенные данные запроса
+     * @param  string|null  $currentType  тип промокода до правки (при создании null)
+     * @param  bool  $hasLinkedProducts  есть ли у промокода уже привязанные товары
+     */
+    private function alignAppliesToAllProducts(array $validated, ?string $currentType = null, bool $hasLinkedProducts = false): array
+    {
+        $type = $validated['type'] ?? null;
+
+        if ($type !== null) {
+            $validated['applies_to_all_products'] = $type === 'all';
+        }
+
+        if (($type ?? $currentType) === 'specific' && empty($validated['products_with_variants']) && ! $hasLinkedProducts) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'products_with_variants' => 'Выберите товары, на которые действует промокод, или выберите «Все товары».',
+            ]);
+        }
+
+        return $validated;
     }
 
     public function destroy(PromoCode $promoCode)
