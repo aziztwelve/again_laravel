@@ -62,6 +62,40 @@ class CdekCourierAddressTest extends TestCase
         $this->assertSame(1, $service->resolveCityCode('г Москва', 'RU'));
     }
 
+    public function test_city_with_a_note_in_brackets_is_searched_by_its_plain_name(): void
+    {
+        // В справочнике города админки Алматы записан как «Алматы (Алма-Ата)», а СДЭК ищет по «Алматы».
+        \App\Models\Country::firstOrCreate(['code' => 'KZ'], ['name' => 'Казахстан']);
+        $service = Mockery::mock(CdekDeliveryService::class)->makePartial();
+        $service->shouldReceive('cities')->with('Алматы (Алма-Ата)', 'KZ')->andReturn([]);
+        $service->shouldReceive('cities')->with('Алматы', 'KZ')->andReturn([
+            ['code' => 4756, 'full_name' => 'Алматы, городской округ Алматы, Казахстан'],
+            ['code' => 44642, 'full_name' => 'Карагайлы, Наурызбайский район, Алматы, Казахстан'],
+        ]);
+
+        $this->assertSame(4756, $service->resolveCityCode('Алматы (Алма-Ата)', 'Казахстан'));
+        $this->assertSame(4756, $service->resolveCityCode('г. Алматы (Алма-Ата)', 'KZ'));
+        $this->assertSame(4756, $service->resolveCityCode('Алматы', 'KZ'));
+    }
+
+    public function test_courier_to_almaty_gets_city_code_and_tariff_from_the_address(): void
+    {
+        \App\Models\Country::firstOrCreate(['code' => 'KZ'], ['name' => 'Казахстан']);
+        $service = Mockery::mock(CdekDeliveryService::class)->makePartial();
+        $service->shouldReceive('cities')->with('Алматы', 'KZ')->andReturn([['code' => 4756, 'full_name' => 'Алматы, городской округ Алматы, Казахстан']]);
+        $service->shouldReceive('calculateTariffs')->once()->andReturn([
+            ['tariff_code' => 139, 'tariff_name' => 'Посылка дверь-дверь', 'price' => 500.0, 'delivery_mode' => 1],
+        ]);
+
+        $result = $service->completeCourierFromAddress([], ['city' => 'Алматы (Алма-Ата)', 'country' => 'Казахстан', 'address' => 'ул. Красногорская, д. 35/1а'], self::ITEMS);
+
+        $this->assertSame('cdek', $result['provider']);
+        $this->assertSame('courier', $result['delivery_type']);
+        $this->assertSame(4756, $result['destination']['city_code']);
+        $this->assertSame(139, $result['tariff_code']);
+        $this->assertEquals(500.0, $result['price']);
+    }
+
     public function test_ambiguous_city_with_region_is_not_guessed(): void
     {
         $service = $this->partialService([

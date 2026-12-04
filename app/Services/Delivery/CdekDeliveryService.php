@@ -365,6 +365,9 @@ class CdekDeliveryService extends DeliveryService
         }
 
         $name = trim(explode(',', $city)[0]);
+        // «Алматы (Алма-Ата)»: уточнение в скобках не входит в название города у СДЭК, и поиск по всей строке
+        // ничего не находил (заказ 42461 остался без города и тарифа).
+        $name = trim(preg_replace('/\s*\([^)]*\)/u', '', $name));
         $name = trim(preg_replace('/^(г|гор|п|пгт|пос|с|д|рп|ст-ца)\.?\s+/iu', '', $name));
         if ($name === '') {
             return null;
