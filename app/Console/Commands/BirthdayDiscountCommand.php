@@ -17,6 +17,12 @@ class BirthdayDiscountCommand extends Command
 
     protected $description = 'Обработать скидки на день рождения';
 
+    /**
+     * Через сколько дней после выдачи наступает последний день действия кода. Эту дату клиент видит
+     * на карточке в профиле («Дата окончания»), и она входит в срок.
+     */
+    private const VALID_DAYS = 6;
+
     public function handle(): int
     {
         try {
@@ -25,10 +31,10 @@ class BirthdayDiscountCommand extends Command
             // Шаг 1: Найти клиентов у кого ДР за 3 дня
             $this->findAndCreateBirthdayDiscounts();
 
-            // Шаг 2: Отправить напоминание за 1 день до окончания
+            // Шаг 2: Отправить напоминание в последний день действия
             $this->sendReminderNotifications();
 
-            // Шаг 3: Удалить использованные промокоды
+            // Шаг 3: Снять промокоды, срок которых вышел
             $this->removeBirthdayDiscounts();
 
             $this->info('✅ Обработка завершена успешно');
@@ -72,7 +78,7 @@ class BirthdayDiscountCommand extends Command
                 $existingPromo = $profile->client->promoCodes()
                     ->where('template_type', 'birthday')
                     ->wherePivot('birthday_discount', true)
-                    ->wherePivot('notified_at', '>=', Carbon::now()->subDays(6))
+                    ->wherePivot('notified_at', '>=', Carbon::now()->subDays(self::VALID_DAYS))
                     ->first();
 
                 if ($existingPromo) {
@@ -106,17 +112,17 @@ class BirthdayDiscountCommand extends Command
     }
 
     /**
-     * Шаг 2: Отправить напоминание за 1 день до окончания
+     * Шаг 2: Отправить напоминание в последний день действия
      */
     protected function sendReminderNotifications(): void
     {
-        // Найти промокоды которые были добавлены 5 дней назад и не отправили напоминание
-        $fiveDaysAgo = Carbon::now()->subDays(5)->toDateString();
+        // Только те, у кого последний день сегодня: в тексте напоминания сказано «сегодня крайний день»
+        $issuedOn = Carbon::now()->subDays(self::VALID_DAYS)->toDateString();
 
         $clientPromoCodes = \DB::table('promo_code_client')
             ->where('birthday_discount', true)
             ->where('reminder_sent', false)
-            ->whereDate('notified_at', $fiveDaysAgo)
+            ->whereDate('notified_at', $issuedOn)
             ->get();
 
         $this->info('📢 Найдено промокодов для напоминания: '.$clientPromoCodes->count());
@@ -157,16 +163,16 @@ class BirthdayDiscountCommand extends Command
     }
 
     /**
-     * Шаг 3: Удалить использованные промокоды (6 дней истекли)
+     * Шаг 3: Снять промокоды, срок которых вышел (на следующий день после последнего дня действия)
      */
     protected function removeBirthdayDiscounts(): void
     {
-        // Найти промокоды которые были добавлены 6 дней назад
-        $sixDaysAgo = Carbon::now()->subDays(6)->toDateString();
+        // «Не позже», а не «ровно»: если запуск пропущен, связка снимется в следующий раз
+        $lastExpiredIssueDate = Carbon::now()->subDays(self::VALID_DAYS + 1)->toDateString();
 
         $clientPromoCodes = \DB::table('promo_code_client')
             ->where('birthday_discount', true)
-            ->whereDate('notified_at', $sixDaysAgo)
+            ->whereDate('notified_at', '<=', $lastExpiredIssueDate)
             ->get();
 
         $this->info('🗑️  Найдено промокодов для удаления: '.$clientPromoCodes->count());
@@ -241,7 +247,7 @@ class BirthdayDiscountCommand extends Command
     }
 
     /**
-     * Отправить напоминание за 1 день до окончания
+     * Напоминание о последнем дне действия
      */
     protected function sendReminderNotification(Client $client, PromoCode $promoCode): void
     {
