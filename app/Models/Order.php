@@ -75,6 +75,8 @@ class Order extends Model
         // тарифа до обнуления (см. docs/tasks/free-shipping.md).
         'free_shipping_rule_id',
         'delivery_cost_original',
+        // Платная доставка по решению менеджера: правила бесплатной доставки не применяются.
+        'delivery_cost_manual',
         'delivery_data',
         'delivery_comment',
         'delivery_target_id',
@@ -117,6 +119,7 @@ class Order extends Model
         'delivery_date' => 'datetime',
         'delivery_data' => 'array',
         'delivery_cost_original' => 'decimal:2',
+        'delivery_cost_manual' => 'boolean',
 
         'gift_card_amount' => 'decimal:2',
 

@@ -36,6 +36,7 @@ class OrderHistoryService
         'total_amount' => 'Сумма заказа',
         'delivery_method_id' => 'Способ доставки',
         'delivery_cost' => 'Стоимость доставки',
+        'delivery_cost_manual' => 'Признак «платная доставка поверх бесплатной»',
         'notes' => 'Комментарий',
         'seller_comment' => 'Комментарий продавца',
         'assigned_user_id' => 'Менеджер',
@@ -334,6 +335,10 @@ class OrderHistoryService
                 return (string) $value;
             }
             return $user->get_full_name() ?: ($user->email ?? (string) $value);
+        }
+
+        if ($field === 'delivery_cost_manual') {
+            return $value ? 'да' : 'нет';
         }
 
         if (in_array($field, ['total_amount', 'delivery_cost'], true)) {

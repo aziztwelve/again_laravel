@@ -36,6 +36,7 @@ class OrderUpdateService
                 'total_amount' => $order->total_amount,
                 'delivery_method_id' => $order->delivery_method_id,
                 'delivery_cost' => $order->delivery_cost,
+                'delivery_cost_manual' => (bool) $order->delivery_cost_manual,
                 'notes' => $order->notes,
                 'seller_comment' => $order->seller_comment,
                 'assigned_user_id' => $order->assigned_user_id,
@@ -80,6 +81,15 @@ class OrderUpdateService
                 $filteredData['delivery_cost'] = 0;
                 $filteredData['delivery_cost_original'] = null;
                 $filteredData['free_shipping_rule_id'] = null;
+            }
+
+            // «Платная доставка»: менеджер берёт сумму, даже если положена бесплатная (экспресс).
+            // Новая стоимость или новый способ без этой пометки её снимают. Нулевую сумму не фиксируем,
+            // иначе доставка осталась бы бесплатной и после того, как правило перестанет подходить.
+            if (array_key_exists('delivery_cost_manual', $data)
+                || array_key_exists('delivery_cost', $filteredData)) {
+                $cost = (float) ($filteredData['delivery_cost'] ?? $order->delivery_cost ?? 0);
+                $filteredData['delivery_cost_manual'] = (bool) ($data['delivery_cost_manual'] ?? false) && $cost > 0;
             }
 
             // Комментарий продавца обрабатываем отдельно: разрешаем пустую строку/null
@@ -273,6 +283,7 @@ class OrderUpdateService
                 'total_amount' => $order->total_amount,
                 'delivery_method_id' => $order->delivery_method_id,
                 'delivery_cost' => $order->delivery_cost,
+                'delivery_cost_manual' => (bool) $order->delivery_cost_manual,
                 'notes' => $order->notes,
                 'seller_comment' => $order->seller_comment,
                 'assigned_user_id' => $order->assigned_user_id,
@@ -920,6 +931,7 @@ class OrderUpdateService
             'items' => $items,
             'promo' => $order->promo_code_id,
             'delivery_method' => $order->delivery_method_id,
+            'delivery_cost_manual' => (bool) $order->delivery_cost_manual,
             'payment' => $payment instanceof \BackedEnum ? $payment->value : (string) $payment,
             'delivery_data' => $order->delivery_data,
             'gift_card' => round((float) $order->gift_card_amount, 2),
@@ -1246,6 +1258,12 @@ class OrderUpdateService
 
         if (array_key_exists('delivery_cost', $data)
             && abs(round((float) ($data['delivery_cost'] ?? 0), 2) - round((float) ($order->delivery_cost ?? 0), 2)) >= 0.005) {
+            return true;
+        }
+
+        // Снятие или установка «платной доставки» тоже может поменять итог.
+        if (array_key_exists('delivery_cost_manual', $data)
+            && (bool) $data['delivery_cost_manual'] !== (bool) $order->delivery_cost_manual) {
             return true;
         }
 

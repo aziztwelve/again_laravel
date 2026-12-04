@@ -27,6 +27,8 @@ class UpdateOrderRequest extends FormRequest
             'payment_method' => 'nullable|string|max:255',
             'delivery_method_id' => 'nullable|integer|exists:delivery_methods,id',
             'delivery_cost' => 'nullable|numeric|min:0|max:1000000',
+            // Взять стоимость с клиента, даже если положена бесплатная доставка.
+            'delivery_cost_manual' => 'nullable|boolean',
             // Пункт выдачи, выбранный на карте (см. OrderUpdateService::applyPickupPoint).
             'pvz_provider' => 'nullable|in:cdek,yandex',
             'pvz_code' => 'nullable|string|max:255',

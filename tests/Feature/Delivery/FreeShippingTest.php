@@ -412,6 +412,61 @@ class FreeShippingTest extends TestCase
         $this->assertSame(1800.0, (float) $order->total_amount);
     }
 
+    /** Экспресс за доплату: с пометкой «платная доставка» правило сумму не обнуляет. */
+    public function test_manual_paid_delivery_survives_free_shipping_rule(): void
+    {
+        $this->rule(['min_order_amount' => 5000, 'services' => ['cdek'], 'delivery_types' => ['pickup']]);
+        $product = $this->product(1000);
+        $order = $this->order($product, 1000, 390);
+        $update = fn (array $data) => app(OrderUpdateService::class)->update($order->refresh(), $data);
+        $items = fn (int $qty) => [['product_id' => $product->id, 'quantity' => $qty, 'price' => 1000]];
+
+        // 6000 ₽ — доставка стала бесплатной.
+        $update(['items' => $items(6)]);
+        $this->assertSame(0.0, (float) $order->refresh()->delivery_cost);
+
+        $update(['delivery_cost' => 1600, 'delivery_cost_manual' => true]);
+        $order->refresh();
+        $this->assertSame(1600.0, (float) $order->delivery_cost);
+        $this->assertTrue($order->delivery_cost_manual);
+        $this->assertNull($order->free_shipping_rule_id);
+        $this->assertNull($order->delivery_cost_original);
+        $this->assertSame(7600.0, (float) $order->total_amount);
+
+        // Последующая правка состава сумму не обнуляет.
+        $update(['items' => $items(7)]);
+        $order->refresh();
+        $this->assertSame(1600.0, (float) $order->delivery_cost);
+        $this->assertSame(8600.0, (float) $order->total_amount);
+
+        // Сняли пометку, не меняя сумму, — снова действует правило.
+        $update(['delivery_cost_manual' => false]);
+        $order->refresh();
+        $this->assertFalse($order->delivery_cost_manual);
+        $this->assertSame(0.0, (float) $order->delivery_cost);
+        $this->assertSame(1600.0, (float) $order->delivery_cost_original);
+        $this->assertSame(7000.0, (float) $order->total_amount);
+    }
+
+    /** Нулевую сумму «платной доставкой» не фиксируем; новый способ доставки пометку снимает. */
+    public function test_manual_paid_delivery_flag_is_dropped_for_zero_cost_and_new_method(): void
+    {
+        $product = $this->product(1000);
+        $order = $this->order($product, 1000, 390);
+
+        app(OrderUpdateService::class)->update($order, ['delivery_cost' => 0, 'delivery_cost_manual' => true]);
+        $this->assertFalse($order->refresh()->delivery_cost_manual);
+
+        app(OrderUpdateService::class)->update($order, ['delivery_cost' => 800, 'delivery_cost_manual' => true]);
+        $this->assertTrue($order->refresh()->delivery_cost_manual);
+
+        $other = DeliveryMethod::where('code', 'cdek_courier')->firstOrFail();
+        app(OrderUpdateService::class)->update($order, ['delivery_method_id' => $other->id]);
+        $order->refresh();
+        $this->assertFalse($order->delivery_cost_manual);
+        $this->assertSame(0.0, (float) $order->delivery_cost);
+    }
+
     /** Правка полей, не влияющих на условия, стоимость доставки не трогает. */
     public function test_unrelated_order_update_keeps_delivery_cost(): void
     {

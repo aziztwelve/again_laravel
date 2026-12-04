@@ -216,6 +216,18 @@ class FreeShippingService
     {
         $order->loadMissing(['items', 'address', 'deliveryMethod']);
 
+        // Менеджер назначил платную доставку: правила её не обнуляют при любом пересчёте.
+        if ($order->delivery_cost_manual) {
+            $order->forceFill([
+                'delivery_cost' => $baseCostOverride ?? $order->delivery_cost,
+                'delivery_cost_original' => null,
+                'free_shipping_rule_id' => null,
+            ])->save();
+            $order->updateTotalAmount();
+
+            return null;
+        }
+
         $context = $this->contextFromOrder($order, $geoOverrides);
         $match = $this->evaluate($context);
 
