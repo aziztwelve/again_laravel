@@ -306,7 +306,7 @@ class PartialRefundTest extends TestCase
             $message = collect($properties)->first(fn ($value, $key) => str_ends_with((string) $key, 'message'));
             $data = collect($properties)->first(fn ($value, $key) => str_ends_with((string) $key, 'data'));
 
-            return str_contains($message, '250 ₽') && str_contains($message, '№4242')
+            return str_contains($message, 'оформили возврат 250 ₽') && str_contains($message, '№4242')
                 && ! str_contains($message, 'Служебная причина')
                 && $data['type'] === 'order_refund'
                 && str_contains($data['html'], '250 ₽');
@@ -353,5 +353,83 @@ class PartialRefundTest extends TestCase
 
         $this->assertSame(1, $payment->refunds()->count());
         Bus::assertNothingDispatched();
+    }
+
+    // === Полный возврат «Отменить оплату» и итог возврата из уведомления ===
+
+    public function test_cancel_payment_for_a_provider_that_only_marks_the_payment_records_the_refund_and_notifies(): void
+    {
+        config(['payment.providers.robokassa.class' => FakeMarkingRefundProvider::class]);
+        app()->forgetInstance('payment');
+        [$order, $payment] = $this->paidOrder(2000, 'robokassa');
+        $order = $this->withClient($order, 'client-cancel@example.com', '4250');
+
+        $this->postJson("/api/orders/{$order->id}/refund-payment")->assertOk();
+
+        $refund = $payment->refunds()->first();
+        $this->assertNotNull($refund, 'возврат записан, хотя провайдер только пометил платёж');
+        $this->assertSame(2000.0, (float) $refund->amount);
+        $this->assertSame('api', $refund->source);
+        $this->assertSame('Отмена оплаты', $refund->reason);
+        $this->assertSame(Payment::STATUS_REFUNDED, $payment->fresh()->status);
+        $this->assertSame(OrderStatus::RETURN_PAYMENT, $order->fresh()->status);
+        Bus::assertDispatchedTimes(SendNotificationJob::class, 1);
+    }
+
+    public function test_cancel_payment_through_cloudpayments_is_not_recorded_twice(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        $this->fakeCloudPayments(7050);
+
+        $this->postJson("/api/orders/{$order->id}/refund-payment")->assertOk();
+
+        $this->assertSame(1, $payment->refunds()->count());
+        $this->assertSame(1000.0, $payment->fresh()->refundedAmount());
+    }
+
+    public function test_provider_notification_about_a_recorded_refund_is_kept_on_the_record(): void
+    {
+        [$order, $payment] = $this->paidOrder(1000);
+        $payment->update(['provider_payment_id' => '9001']);
+        $this->fakeCloudPayments(7060);
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 300])->assertOk();
+
+        $this->webhook(['TransactionId' => 7060, 'PaymentTransactionId' => 9001, 'Amount' => 300, 'Currency' => 'RUB', 'Status' => 'Completed'])->assertOk();
+
+        $refund = $payment->refunds()->first();
+        $this->assertSame(1, $payment->refunds()->count());
+        $this->assertSame('Completed', data_get($refund->provider_data, 'refund_webhook.Status'), 'итог возврата из уведомления сохранён');
+        $this->assertNotNull(data_get($refund->provider_data, 'refund'), 'ответ API тоже на месте');
+    }
+}
+
+/** Провайдер, который при возврате только помечает платёж возвращённым (так делают Robokassa, ЮKassa, Яндекс Пэй). */
+class FakeMarkingRefundProvider extends \App\Services\Payment\AbstractPaymentProvider
+{
+    public static function getProviderCode(): string
+    {
+        return 'robokassa';
+    }
+
+    public function initializePayment(\App\DTOs\PaymentDTO $paymentDTO): array
+    {
+        return [];
+    }
+
+    public function processPayment(array $data): Payment
+    {
+        throw new \RuntimeException('not used');
+    }
+
+    public function checkPaymentStatus(Payment $payment): string
+    {
+        return $payment->status;
+    }
+
+    public function refundPayment(Payment $payment, ?float $amount = null): bool
+    {
+        $payment->update(['status' => Payment::STATUS_REFUNDED]);
+
+        return true;
     }
 }

@@ -646,10 +646,25 @@ class OrderController extends Controller
         }
 
         try {
-            $success = app('payment')->refundPayment($payment, $payment->refundableAmount());
+            $refundable = $payment->refundableAmount();
+            $lastRefundId = (int) $payment->refunds()->max('id');
+            $success = app('payment')->refundPayment($payment, $refundable);
 
             if (! $success) {
                 return $this->errorResponse('Платёжный провайдер отклонил возврат', 500);
+            }
+
+            // CloudPayments записывает возврат сам. Robokassa и другие провайдеры только помечают платёж
+            // возвращённым: записываем возврат здесь, чтобы он попал в «Расчёты», историю и сообщение клиенту.
+            if (! $payment->refunds()->where('id', '>', $lastRefundId)->exists()) {
+                app(\App\Services\Payment\PaymentRefundService::class)->record(
+                    $payment->fresh(),
+                    $refundable,
+                    \App\Models\PaymentRefund::SOURCE_API,
+                    null,
+                    $user->id,
+                    'Отмена оплаты'
+                );
             }
 
             $order->update(['status' => \App\Enums\OrderStatus::RETURN_PAYMENT]);

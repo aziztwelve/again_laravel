@@ -272,7 +272,11 @@ class OrderUpdateService
             // доставки/оплаты или сама цена доставки могли измениться, а порог
             // сравнивается с актуальной суммой выкупа. Убрали половину товаров —
             // доставка снова становится платной (см. docs/tasks/free-shipping.md).
-            $this->recalculateFreeShipping($order, $data, $freeShippingBefore);
+            // С «Отгружен» сумма заказа не меняется (Q4): правка адреса, пункта выдачи или способа оплаты
+            // у отгруженного заказа не должна заново применять правила бесплатной доставки.
+            if (! in_array($originalSnapshot['status'], self::COMPOSITION_LOCKED_STATUSES, true)) {
+                $this->recalculateFreeShipping($order, $data, $freeShippingBefore);
+            }
 
             // Пишем в историю diff отслеживаемых полей
             $order->refresh();

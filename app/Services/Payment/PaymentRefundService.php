@@ -49,19 +49,29 @@ class PaymentRefundService
             // Блокировка платежа: API-ответ и вебхук провайдера об одном возврате не должны записаться дважды.
             $locked = Payment::query()->lockForUpdate()->findOrFail($payment->id);
 
+            // Уведомление провайдера о возврате, который уже записан: сохраняем его данные в запись. У СБП итог
+            // возврата («Завершён» или «Отклонён») приходит только уведомлением, а не в ответе на запрос возврата.
+            $keepWebhook = function (PaymentRefund $row) use ($source, $providerData): PaymentRefund {
+                if ($source === PaymentRefund::SOURCE_WEBHOOK && $providerData) {
+                    $row->update(['provider_data' => array_merge($row->provider_data ?? [], $providerData)]);
+                }
+
+                return $row;
+            };
+
             // Платёж уже возвращён целиком (в том числе до учёта частичных возвратов): повтор уведомления
             // провайдера с другим номером не добавляет ещё один возврат.
             if ($locked->status === Payment::STATUS_REFUNDED && $source === PaymentRefund::SOURCE_WEBHOOK) {
                 $last = PaymentRefund::query()->where('payment_id', $locked->id)->latest('id')->first();
                 if ($last) {
-                    return $last;
+                    return $keepWebhook($last);
                 }
             }
 
             if ($providerRefundId !== null) {
                 $existing = PaymentRefund::query()->where('provider_refund_id', $providerRefundId)->first();
                 if ($existing) {
-                    return $existing;
+                    return $keepWebhook($existing);
                 }
 
                 // Ответ API не назвал номер возврата, а вебхук о нём пришёл: это та же запись, а не второй возврат.
@@ -77,7 +87,7 @@ class PaymentRefundService
                     if ($sameFromApi) {
                         $sameFromApi->update(['provider_refund_id' => $providerRefundId]);
 
-                        return $sameFromApi;
+                        return $keepWebhook($sameFromApi);
                     }
                 }
             }

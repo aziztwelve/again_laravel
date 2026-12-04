@@ -775,4 +775,42 @@ class OrderEditScenariosTest extends TestCase
 
         $this->assertSame([320.0], $this->autoSummary($order));
     }
+
+    // === Q4: у отгруженного заказа сумма не меняется и при правке адреса ===
+
+    public function test_shipped_order_keeps_free_delivery_when_the_address_or_payment_method_changes(): void
+    {
+        $rule = FreeShippingRule::create(['name' => 'ES locked rule', 'is_active' => true, 'priority' => 0, 'min_order_amount' => 5000]);
+        $product = $this->product(6000);
+        $make = function (OrderStatus $status) use ($rule, $product) {
+            $order = $this->order([
+                'status' => $status, 'payment_status' => PaymentStatus::PAID, 'total_amount' => 6000,
+                'delivery_cost' => 0, 'delivery_cost_original' => 500, 'free_shipping_rule_id' => $rule->id,
+                'payment_method' => 'card_ru',
+            ]);
+            $order->items()->create(['product_id' => $product->id, 'quantity' => 1, 'price' => 6000, 'discount' => 0]);
+            $order->address()->create(['country' => 'Россия', 'city' => 'Москва', 'address' => 'ул. Тестовая, 1']);
+
+            return $order;
+        };
+        $shipped = $make(OrderStatus::SHIPPED);
+        $open = $make(OrderStatus::PROCESSING);
+
+        // Акция бесплатной доставки закончилась уже после отгрузки.
+        $rule->update(['is_active' => false]);
+        app(\App\Services\Delivery\FreeShippingService::class)->flushCache();
+
+        $edit = ['delivery_address' => ['country' => 'Россия', 'city' => 'Казань', 'address' => 'ул. Новая, 2'], 'payment_method' => 'robokassa'];
+        $service = app(OrderUpdateService::class);
+        $this->assertNull($service->compositionLockedReason($shipped, $edit), 'адрес и способ оплаты у отгруженного заказа правятся');
+        $this->assertTrue($service->update($shipped, $edit));
+        $this->assertTrue($service->update($open, $edit));
+
+        $shipped->refresh();
+        $this->assertSame(0.0, (float) $shipped->delivery_cost, 'отгруженный заказ не получил платную доставку задним числом');
+        $this->assertSame(6000.0, (float) $shipped->total_amount);
+        $this->assertSame('Казань', $shipped->address()->first()->city);
+        // Открытый заказ по-прежнему пересчитывается по действующим правилам.
+        $this->assertSame(500.0, (float) $open->fresh()->delivery_cost);
+    }
 }
