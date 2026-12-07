@@ -1,0 +1,410 @@
+<?php
+
+namespace App\Http\Controllers\Api\Admin;
+
+use App\Enums\OrderStatus;
+use App\Enums\PaymentStatus;
+use App\Http\Controllers\Controller;
+use App\Models\Order;
+use App\Models\PochtaBatch;
+use App\Models\PochtaShipment;
+use App\Services\Delivery\Pochta\PochtaShipmentException;
+use App\Services\Delivery\Pochta\PochtaShipmentService;
+use App\Services\Delivery\PochtaDeliveryService;
+use App\Services\Order\OrderAuthorizationService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Throwable;
+
+/**
+ * Отправления Почты России в админке: карточка заказа и страница «Почта России» (заказы к отправке, партии, документы).
+ * Вся логика — в PochtaShipmentService; здесь доступ, проверка полей и ответы.
+ */
+class PochtaShipmentController extends Controller
+{
+    /** Заказы без отправления, которые уже не нужно отправлять. */
+    private const SKIPPED_STATUSES = [
+        OrderStatus::CANCELLED, OrderStatus::DELIVERED, OrderStatus::SHIPPED, OrderStatus::PRODUCT_RETURN, OrderStatus::RETURN_PAYMENT,
+    ];
+
+    public function __construct(
+        private PochtaShipmentService $service,
+        private OrderAuthorizationService $authorization,
+    ) {
+    }
+
+    // ------------------------------------------------------------------ карточка заказа
+
+    /** Состояние отправления заказа и черновик для формы «Создать отправление». */
+    public function show(Request $request, Order $order): JsonResponse
+    {
+        if (! $this->authorization->canView($request->user(), $order)) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        $isPochta = $this->service->isPochtaOrder($order);
+        $shipment = PochtaShipment::query()->where('order_id', $order->id)->first();
+
+        return $this->ok('', [
+            'is_pochta' => $isPochta,
+            'shipment' => $shipment ? $this->shipmentRow($shipment) : null,
+            'draft' => $isPochta && ! $shipment ? $this->service->draft($order) : null,
+            'blocker' => $isPochta ? $this->service->blocker($order) : null,
+        ]);
+    }
+
+    /** «Проверить адрес»: Почта разбирает адрес на части и находит индекс. Ничего не создаёт. */
+    public function checkAddress(Request $request, Order $order, PochtaDeliveryService $delivery): JsonResponse
+    {
+        if (! $this->authorization->canView($request->user(), $order)) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        $data = $request->validate(['city' => 'nullable|string|max:255', 'address' => 'required|string|max:500']);
+
+        try {
+            return $this->ok('', ['parsed' => $delivery->parseAddress((string) ($data['city'] ?? ''), $data['address'])]);
+        } catch (\InvalidArgumentException $exception) {
+            return $this->error($exception->getMessage(), 422);
+        } catch (\RuntimeException $exception) {
+            return $this->error($exception->getMessage(), 502);
+        }
+    }
+
+    /** Создаёт отправление в «Новых» кабинета Почты. Обратимо, пока отправление не в партии. */
+    public function store(Request $request, Order $order): JsonResponse
+    {
+        if (! $this->authorization->canView($request->user(), $order) || ! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        $input = $request->validate([
+            'mail_type' => 'required|string|max:50',
+            'mass' => 'required|integer|min:1|max:100000',
+            'declared_value' => 'nullable|numeric|min:0|max:100000000',
+            'recipient' => 'required|array',
+            'recipient.*' => 'nullable|string|max:150',
+            'address' => 'required|array',
+            'address.*' => 'nullable|string|max:255',
+            'customs' => 'nullable|array',
+            'customs.entries_type' => 'nullable|string|max:30',
+            'customs.entries' => 'nullable|array|max:100',
+            'customs.entries.*.description' => 'nullable|string|max:255',
+            'customs.entries.*.tnved_code' => 'nullable|string|max:20',
+            'customs.entries.*.country_code' => 'nullable|string|max:2',
+            'customs.entries.*.amount' => 'nullable|integer|min:0|max:100000',
+            'customs.entries.*.weight' => 'nullable|integer|min:0|max:100000',
+            'customs.entries.*.value' => 'nullable|numeric|min:0|max:100000000',
+        ]);
+
+        return $this->guard(function () use ($order, $input, $request) {
+            ['shipment' => $shipment, 'adopted' => $adopted] = $this->service->create($order, $input, $request->user()?->id);
+
+            return $this->ok(
+                $adopted
+                    ? 'Отправление уже было в «Новых» кабинета Почты: привязано к заказу, второе не создавалось.'
+                    : 'Отправление создано в Почте России. Пока оно в «Новых», его можно удалить.',
+                ['shipment' => $this->shipmentRow($shipment)],
+                201,
+            );
+        });
+    }
+
+    /** Удаляет отправление из «Новых» кабинета Почты. После формирования партии нельзя. */
+    public function destroy(Request $request, Order $order): JsonResponse
+    {
+        if (! $this->authorization->canView($request->user(), $order) || ! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        $shipment = PochtaShipment::query()->where('order_id', $order->id)->first();
+        if (! $shipment) {
+            return $this->error('Для заказа нет отправления в Почте.', 404);
+        }
+
+        return $this->guard(function () use ($shipment) {
+            $this->service->delete($shipment);
+
+            return $this->ok('Отправление удалено из Почты России.');
+        });
+    }
+
+    /** Ярлык заказа (Ф7п или Е-1) в PDF. */
+    public function forms(Request $request, Order $order): Response|JsonResponse
+    {
+        if (! $this->authorization->canView($request->user(), $order)) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        $shipment = PochtaShipment::query()->where('order_id', $order->id)->first();
+        if (! $shipment) {
+            return $this->error('Для заказа нет отправления в Почте.', 404);
+        }
+
+        return $this->guard(fn () => $this->file($this->service->shipmentForms($shipment, $request->query('sending_date'))));
+    }
+
+    // ------------------------------------------------------------------ страница «Почта России»
+
+    /** Вкладки «К отправке» (pending) и «Отправлено» (shipped). */
+    public function index(Request $request): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        return $request->query('tab') === 'shipped' ? $this->shippedList() : $this->pendingList((int) $request->query('days', 60));
+    }
+
+    private function pendingList(int $days): JsonResponse
+    {
+        $days = max(1, min($days, 365));
+        $codes = PochtaDeliveryService::METHOD_CODES;
+        $withShipment = PochtaShipment::query()->select('order_id');
+
+        $orders = Order::query()
+            ->whereHas('deliveryMethod', fn ($query) => $query->whereIn('code', $codes))
+            ->where(function ($query) use ($days, $withShipment) {
+                // Отправление в «Новых» показываем всегда, остальные — оплаченные заказы, которые ещё не отправлены.
+                $query->whereIn('id', PochtaShipment::query()->where('state', PochtaShipment::CREATED)->select('order_id'))
+                    ->orWhere(fn ($query) => $query
+                        ->where('payment_status', PaymentStatus::PAID->value)
+                        ->whereNotIn('status', array_map(fn (OrderStatus $status) => $status->value, self::SKIPPED_STATUSES))
+                        ->where('created_at', '>=', now()->subDays($days))
+                        ->whereNotIn('id', $withShipment));
+            })
+            ->with(['deliveryMethod', 'address', 'items.product', 'items.variant'])
+            ->orderByDesc('id')
+            ->paginate(50);
+
+        $shipments = PochtaShipment::query()->whereIn('order_id', $orders->pluck('id'))->get()->keyBy('order_id');
+
+        $rows = $orders->getCollection()->map(function (Order $order) use ($shipments) {
+            $shipment = $shipments->get($order->id);
+            $parcel = $shipment ? null : $this->service->estimate($order);
+
+            return [
+                'order_id' => $order->id,
+                'order_number' => $order->order_number ?: $order->id,
+                'status' => $order->status?->value,
+                'status_label' => $order->status?->label(),
+                'recipient' => trim(implode(' ', array_filter([$order->address?->recipient_last_name, $order->address?->recipient_first_name]))),
+                'country' => $order->address?->country,
+                'city' => $order->address?->city,
+                'address' => $order->address?->address,
+                'method_name' => $order->deliveryMethod?->name,
+                'international' => str_starts_with((string) $order->deliveryMethod?->code, 'international'),
+                'mass' => $shipment?->mass ?? $parcel['mass'],
+                'declared_value' => $shipment ? $shipment->declared_value / 100 : round($parcel['declared'] / 100, 2),
+                'shipment' => $shipment ? $this->shipmentRow($shipment) : null,
+            ];
+        })->values();
+
+        return $this->ok('', ['rows' => $rows, 'meta' => $this->meta($orders)]);
+    }
+
+    private function shippedList(): JsonResponse
+    {
+        $shipments = PochtaShipment::query()
+            ->whereIn('state', [PochtaShipment::IN_BATCH, PochtaShipment::SHIPPED])
+            ->with(['order.address', 'batch'])
+            ->orderByDesc('id')
+            ->paginate(50);
+
+        $rows = $shipments->getCollection()->map(fn (PochtaShipment $shipment) => $this->shipmentRow($shipment) + [
+            'order_number' => $shipment->order?->order_number ?: $shipment->order_id,
+            'recipient' => trim(implode(' ', array_filter([$shipment->order?->address?->recipient_last_name, $shipment->order?->address?->recipient_first_name]))),
+            'country' => $shipment->order?->address?->country,
+            'city' => $shipment->order?->address?->city,
+            'batch_status' => $shipment->batch?->status,
+        ])->values();
+
+        return $this->ok('', ['rows' => $rows, 'meta' => $this->meta($shipments)]);
+    }
+
+    /** Вкладка «Партии». */
+    public function batches(Request $request): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        $batches = PochtaBatch::query()->with(['shipments.order'])->orderByDesc('id')->paginate(30);
+
+        return $this->ok('', [
+            'rows' => $batches->getCollection()->map(fn (PochtaBatch $batch) => $this->batchRow($batch))->values(),
+            'meta' => $this->meta($batches),
+        ]);
+    }
+
+    /** Собирает партию из выбранных отправлений. Почта партию не отменяет, поэтому нужно явное подтверждение. */
+    public function createBatch(Request $request): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        $data = $request->validate([
+            'shipment_ids' => 'required|array|min:1|max:200',
+            'shipment_ids.*' => 'integer',
+            'sending_date' => 'nullable|date',
+            'confirm' => 'accepted',
+        ]);
+
+        return $this->guard(function () use ($data, $request) {
+            $result = $this->service->createBatch($data['shipment_ids'], $data['sending_date'] ?? null, $request->user()?->id);
+
+            return $this->ok(
+                sprintf('Партий сформировано: %d, заказов в них: %d.', count($result['batches']), $result['moved']),
+                ['batches' => array_map(fn (PochtaBatch $batch) => $this->batchRow($batch->load('shipments.order')), $result['batches']), 'errors' => $result['errors']],
+                201,
+            );
+        });
+    }
+
+    public function sendingDate(Request $request, PochtaBatch $batch): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+        $data = $request->validate(['sending_date' => 'required|date']);
+
+        return $this->guard(fn () => $this->ok('Дата сдачи изменена.', ['batch' => $this->batchRow($this->service->changeSendingDate($batch, $data['sending_date'])->load('shipments.order'))]));
+    }
+
+    /** «Обновить»: статус партии из Почты; принятая партия даёт заказам трек и «Отгружен». */
+    public function refresh(Request $request, PochtaBatch $batch): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        return $this->guard(function () use ($batch) {
+            $batch = $this->service->syncBatch($batch)->load('shipments.order');
+
+            return $this->ok($batch->last_error ?: 'Партия обновлена.', ['batch' => $this->batchRow($batch)]);
+        });
+    }
+
+    /** Электронная Ф103: Почта письмом отправляет её в отделение. Только с подтверждением. */
+    public function checkin(Request $request, PochtaBatch $batch): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+        $request->validate(['confirm' => 'accepted']);
+
+        return $this->guard(fn () => $this->ok('Электронная Ф103 отправлена в отделение.', ['batch' => $this->batchRow($this->service->checkin($batch)->load('shipments.order'))]));
+    }
+
+    public function f103(Request $request, PochtaBatch $batch): Response|JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        return $this->guard(fn () => $this->file($this->service->batchF103($batch)));
+    }
+
+    public function package(Request $request, PochtaBatch $batch): Response|JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        return $this->guard(fn () => $this->file($this->service->batchPackage($batch)));
+    }
+
+    // ------------------------------------------------------------------ ответы
+
+    /** @return array<string, mixed> */
+    private function shipmentRow(PochtaShipment $shipment): array
+    {
+        return [
+            'id' => $shipment->id,
+            'order_id' => $shipment->order_id,
+            'order_num' => $shipment->order_num,
+            'state' => $shipment->state,
+            'barcode' => $shipment->barcode,
+            'batch_name' => $shipment->batch_name,
+            'mail_type' => $shipment->mail_type,
+            'mail_category' => $shipment->mail_category,
+            'mass' => $shipment->mass,
+            'declared_value' => $shipment->declared_value / 100,
+            'deletable' => $shipment->isDeletable(),
+            'last_error' => $shipment->last_error,
+            'created_at' => $shipment->created_at?->toIso8601String(),
+            'shipped_at' => $shipment->shipped_at?->toIso8601String(),
+        ];
+    }
+
+    /** @return array<string, mixed> */
+    private function batchRow(PochtaBatch $batch): array
+    {
+        return [
+            'id' => $batch->id,
+            'name' => $batch->name,
+            'status' => $batch->status,
+            'sending_date' => $batch->sending_date?->toDateString(),
+            'mail_type' => $batch->mail_type,
+            'mail_category' => $batch->mail_category,
+            'shipments_count' => $batch->shipments_count,
+            'f103_sent_at' => $batch->f103_sent_at?->toIso8601String(),
+            'synced_at' => $batch->synced_at?->toIso8601String(),
+            'last_error' => $batch->last_error,
+            'handed_over' => $batch->isHandedOver(),
+            'shipments' => $batch->shipments->map(fn (PochtaShipment $shipment) => [
+                'order_id' => $shipment->order_id,
+                'order_number' => $shipment->order?->order_number ?: $shipment->order_id,
+                'barcode' => $shipment->barcode,
+                'state' => $shipment->state,
+                'last_error' => $shipment->last_error,
+            ])->values(),
+        ];
+    }
+
+    /** @return array{current_page: int, last_page: int, per_page: int, total: int} */
+    private function meta($paginator): array
+    {
+        return [
+            'current_page' => $paginator->currentPage(),
+            'last_page' => $paginator->lastPage(),
+            'per_page' => $paginator->perPage(),
+            'total' => $paginator->total(),
+        ];
+    }
+
+    /** Ответ с файлом (PDF или архив), который открывается во вкладке или скачивается. */
+    private function file(array $file): Response
+    {
+        return response($file['body'], 200, [
+            'Content-Type' => $file['content_type'],
+            'Content-Disposition' => 'inline; filename="'.$file['filename'].'"',
+        ]);
+    }
+
+    /** Исключения отправлений превращаются в ответ с понятным текстом; остальное попадает в лог. */
+    private function guard(callable $callback): JsonResponse|Response
+    {
+        try {
+            return $callback();
+        } catch (PochtaShipmentException $exception) {
+            return $this->error($exception->getMessage(), $exception->status, $exception->errors ? ['errors' => $exception->errors] : []);
+        } catch (Throwable $exception) {
+            report($exception);
+
+            return $this->error('Не удалось выполнить действие с Почтой России. Подробности в журнале сервера.', 500);
+        }
+    }
+
+    private function ok(string $message, array $data = [], int $status = 200): JsonResponse
+    {
+        return response()->json(['success' => true, 'message' => $message, ...$data], $status);
+    }
+
+    private function error(string $message, int $status = 400, array $extra = []): JsonResponse
+    {
+        return response()->json(['success' => false, 'message' => $message, ...$extra], $status);
+    }
+}

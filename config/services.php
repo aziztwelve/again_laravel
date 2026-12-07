@@ -124,6 +124,9 @@ return [
         // Вес и габариты, если у товара они не заполнены (г и см).
         'default_package' => ['weight' => 80, 'length' => 26, 'width' => 21, 'height' => 4],
         'tariff_cache_minutes' => 10,
+        // Таможенная декларация международных отправлений: код ТН ВЭД по умолчанию (в базе товаров его нет,
+        // менеджер указывает его в форме) и страна происхождения (ISO-2).
+        'customs' => ['tnved' => env('POCHTA_DEFAULT_TNVED'), 'country' => 'RU'],
         // Пока способы Почты России не открыты всем (POCHTA_PUBLIC=false), их видят только покупатели
         // с email из POCHTA_TESTER_EMAILS (через запятую). Покупатель должен быть авторизован.
         'public' => (bool) env('POCHTA_PUBLIC', false),

@@ -52,6 +52,40 @@ class PochtaClient
         return ['successful' => $response->successful(), 'status' => $response->status(), 'data' => $response->json() ?? []];
     }
 
+    /**
+     * Файл от API (PDF формы, zip-архив документов). Обычный `request()` ждёт JSON, а здесь нужны сырые байты
+     * и таймаут побольше: Почта собирает документы дольше, чем отвечает на расчёт тарифа.
+     *
+     * @return array{successful: bool, status: int, body: string, content_type: ?string}
+     */
+    public function download(string $path, array $query = []): array
+    {
+        if (! $this->configured()) {
+            return ['successful' => false, 'status' => 503, 'body' => '', 'content_type' => null];
+        }
+
+        $url = rtrim((string) ($this->settings['base_url'] ?? 'https://otpravka-api.pochta.ru'), '/').'/'.ltrim($path, '/');
+
+        try {
+            $response = Http::withHeaders($this->headers())->accept('*/*')->timeout(60)->connectTimeout(5)->get($url, $query);
+        } catch (ConnectionException) {
+            Log::warning('Pochta API: нет соединения при выгрузке файла', ['path' => $path]);
+
+            return ['successful' => false, 'status' => 503, 'body' => '', 'content_type' => null];
+        }
+
+        if (! $response->successful()) {
+            Log::warning('Pochta API: ошибка при выгрузке файла', ['path' => $path, 'status' => $response->status()]);
+        }
+
+        return [
+            'successful' => $response->successful(),
+            'status' => $response->status(),
+            'body' => $response->successful() ? $response->body() : '',
+            'content_type' => $response->header('Content-Type') ?: null,
+        ];
+    }
+
     private function headers(): array
     {
         return [

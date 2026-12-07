@@ -1,0 +1,962 @@
+<?php
+
+namespace Tests\Feature\Delivery;
+
+use App\Enums\OrderStatus;
+use App\Jobs\PushOrderTracksToMoySkladJob;
+use App\Jobs\SyncOrderToMoySkladJob;
+use App\Models\DeliveryMethod;
+use App\Models\Order;
+use App\Models\OrderItem;
+use App\Models\PochtaBatch;
+use App\Models\PochtaShipment;
+use App\Models\User;
+use App\Services\Delivery\Pochta\PochtaShipmentException;
+use App\Services\Delivery\Pochta\PochtaShipmentService;
+use App\Services\Delivery\PochtaDeliveryService;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
+use Laravel\Sanctum\Sanctum;
+use Tests\TestCase;
+
+/**
+ * Отправления Почты России из админки: создание в «Новых», удаление, партии, документы, трек и «Отгружен».
+ * Запросы к Почте подменены, а любой другой запрос запрещён: в копии сервера лежат настоящие ключи.
+ */
+class PochtaShipmentTest extends TestCase
+{
+    use DatabaseTransactions;
+
+    private const FUTURE = '2030-06-20';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        Cache::flush();
+        Bus::fake();
+        Http::preventStrayRequests();
+        config([
+            'services.pochta.enabled' => true,
+            'services.pochta.public' => true,
+            'services.pochta.token' => 'test-token',
+            'services.pochta.login' => 'user@example.com',
+            'services.pochta.password' => 'secret',
+            'services.pochta.index_from' => null,
+            'services.pochta.customs.tnved' => null,
+        ]);
+    }
+
+    private function service(): PochtaShipmentService
+    {
+        return app(PochtaShipmentService::class);
+    }
+
+    private function method(string $code): DeliveryMethod
+    {
+        return DeliveryMethod::where('code', $code)->first() ?? DeliveryMethod::create([
+            'code' => $code, 'name' => 'Метод '.$code, 'description' => $code, 'is_active' => true, 'settings' => [],
+            'provider_class' => PochtaDeliveryService::class,
+        ]);
+    }
+
+    /** @param  array<string, mixed>  $extra */
+    private function order(string $code = 'russian_post_courier', array $extra = [], array $address = []): Order
+    {
+        $order = Order::create($extra + [
+            'order_number' => 'PS-'.uniqid(), 'status' => 'processing', 'payment_status' => 'paid', 'total_amount' => 3000,
+            'delivery_cost' => 300, 'delivery_method_id' => $this->method($code)->id, 'delivery_data' => [],
+        ]);
+        $order->address()->create($address + [
+            'country' => 'Россия', 'region' => 'Новосибирская область', 'city' => 'Новосибирск', 'address' => 'Ленина, 1',
+            'postal_code' => '630099', 'recipient_first_name' => 'Иван', 'recipient_last_name' => 'Иванов', 'recipient_phone' => '+7 (999) 000-00-00',
+        ]);
+        OrderItem::create(['order_id' => $order->id, 'quantity' => 2, 'price' => 1500, 'legacy_name' => 'Тестовый товар']);
+
+        return $order->fresh();
+    }
+
+    /** Форма «Создать отправление» для курьера по России. */
+    private function courierInput(array $override = []): array
+    {
+        return array_replace_recursive([
+            'mail_type' => 'ONLINE_COURIER', 'mass' => 400, 'declared_value' => 3000,
+            'recipient' => ['surname' => 'Иванов', 'given_name' => 'Иван', 'middle_name' => '', 'phone' => '+7 (999) 000-00-00'],
+            'address' => ['index' => '630099', 'region' => 'Новосибирская обл', 'city' => 'Новосибирск', 'street' => 'Ленина', 'house' => '1', 'room' => '5'],
+        ], $override);
+    }
+
+    private function internationalInput(array $override = []): array
+    {
+        return array_replace_recursive([
+            'mail_type' => 'POSTAL_PARCEL', 'mass' => 500, 'declared_value' => 0,
+            'recipient' => ['surname' => 'Мюллер', 'given_name' => 'Ганс', 'phone' => '+49 151 0000000'],
+            'address' => ['country_code' => 'DE', 'index' => '10115', 'region' => 'Berlin', 'city' => 'Berlin', 'street' => 'Invalidenstrasse 5', 'house' => '5'],
+            'customs' => ['entries_type' => 'SALE_OF_GOODS', 'entries' => [
+                ['description' => 'Test goods', 'tnved_code' => '3307 90', 'amount' => 2, 'weight' => 200, 'value' => 1500.5, 'country_code' => 'RU'],
+            ]],
+        ], $override);
+    }
+
+    private function point(): array
+    {
+        return ['*/1.0/user-shipping-points' => Http::response([['enabled' => true, 'operator-postcode' => '188513', 'ops-address' => 'д.55А, д. Разбегаево']])];
+    }
+
+    /** Почта принимает отправление: в «Новых» его нет, создание отвечает result-id. */
+    private function creatable(int $backlogId = 777): void
+    {
+        Http::fake($this->point() + [
+            '*/1.0/backlog/search*' => Http::response([]),
+            '*/2.0/user/backlog' => Http::response(['orders' => [['result-id' => $backlogId, 'barcode' => 'PRE-'.$backlogId]]]),
+        ]);
+    }
+
+    private function created(Order $order, int $backlogId, string $mailType = 'ONLINE_COURIER'): PochtaShipment
+    {
+        return PochtaShipment::create([
+            'order_id' => $order->id, 'backlog_id' => $backlogId, 'order_num' => (string) $order->order_number, 'state' => 'created',
+            'mail_type' => $mailType, 'mail_category' => 'WITH_DECLARED_VALUE', 'mass' => 400, 'declared_value' => 300000,
+        ]);
+    }
+
+    private function sentBodies(string $method, string $path): array
+    {
+        return Http::recorded()
+            ->filter(fn (array $pair) => $pair[0]->method() === $method && str_contains($pair[0]->url(), $path))
+            ->map(fn (array $pair) => $pair[0]->data())
+            ->values()
+            ->all();
+    }
+
+    // ------------------------------------------------------------------ точка сдачи и черновик
+
+    public function test_shipping_point_comes_from_the_account_and_is_cached(): void
+    {
+        Http::fake($this->point());
+
+        $this->assertSame('188513', $this->service()->shippingPoint()['index']);
+        $this->service()->shippingPoint();
+
+        Http::assertSentCount(1);
+    }
+
+    public function test_configured_index_wins_over_the_account_point(): void
+    {
+        config(['services.pochta.index_from' => '101000']);
+
+        $this->assertSame('101000', $this->service()->shippingPoint()['index']);
+        Http::assertNothingSent();
+    }
+
+    public function test_account_without_shipping_point_is_reported(): void
+    {
+        Http::fake(['*/1.0/user-shipping-points' => Http::response([['enabled' => false, 'operator-postcode' => '188513']])]);
+
+        $this->expectException(PochtaShipmentException::class);
+        $this->service()->shippingPoint();
+    }
+
+    public function test_draft_prefills_weight_declared_value_and_recipient(): void
+    {
+        Http::fake($this->point());
+        $order = $this->order();
+
+        $draft = $this->service()->draft($order);
+
+        $this->assertSame('ONLINE_COURIER', $draft['mail_type']);
+        $this->assertSame(160, $draft['mass'], 'Две единицы по 80 г (вес по умолчанию).');
+        $this->assertSame(3000.0, (float) $draft['declared_value']);
+        $this->assertSame('Иванов', $draft['recipient']['surname']);
+        $this->assertSame('630099', $draft['address']['index']);
+        $this->assertSame('DEFAULT', $draft['address']['type']);
+        $this->assertSame('188513', $draft['shipping_point']['index']);
+        $this->assertNull($draft['blocker']);
+    }
+
+    public function test_draft_of_an_office_order_uses_the_office_and_demand_address(): void
+    {
+        Http::fake($this->point());
+        $order = $this->order('russian_post_office', ['delivery_data' => [
+            'tariff_code' => 'ONLINE_PARCEL', 'pvz' => ['code' => '109012', 'address' => 'Москва, Никольская ул, 7'],
+        ]]);
+
+        $draft = $this->service()->draft($order);
+
+        $this->assertSame('ONLINE_PARCEL', $draft['mail_type']);
+        $this->assertSame('DEMAND', $draft['address']['type']);
+        $this->assertSame('109012', $draft['address']['index']);
+        $this->assertSame('109012', $draft['office']['index']);
+    }
+
+    public function test_draft_of_an_international_order_has_customs_entries_without_a_guessed_tnved(): void
+    {
+        Http::fake($this->point());
+        $order = $this->order('international_pickup', [], ['country' => 'Германия', 'city' => 'Berlin', 'postal_code' => '10115']);
+
+        $draft = $this->service()->draft($order);
+
+        $this->assertTrue($draft['international']);
+        $this->assertSame('SALE_OF_GOODS', $draft['customs']['entries_type']);
+        $this->assertCount(1, $draft['customs']['entries']);
+        $this->assertSame('', $draft['customs']['entries'][0]['tnved_code'], 'Код ТН ВЭД не выдумываем: его вводит менеджер или задаёт настройка.');
+        $this->assertSame(1500.0, (float) $draft['customs']['entries'][0]['value']);
+    }
+
+    public function test_foreign_postcode_keeps_its_letters_in_the_draft(): void
+    {
+        Http::fake($this->point());
+        $order = $this->order('international_pickup', [], ['country' => 'Великобритания', 'city' => 'London', 'postal_code' => 'SW1A 1AA']);
+
+        $this->assertSame('SW1A 1AA', $this->service()->draft($order)['address']['index']);
+    }
+
+    public function test_default_tnved_comes_from_settings_when_configured(): void
+    {
+        Http::fake($this->point());
+        config(['services.pochta.customs.tnved' => '330790']);
+
+        $draft = $this->service()->draft($this->order('international_pickup', [], ['country' => 'Германия']));
+
+        $this->assertSame('330790', $draft['customs']['entries'][0]['tnved_code']);
+    }
+
+    // ------------------------------------------------------------------ создание
+
+    public function test_courier_shipment_is_created_with_the_expected_payload(): void
+    {
+        $this->creatable();
+        $order = $this->order();
+
+        ['shipment' => $shipment, 'adopted' => $adopted] = $this->service()->create($order, $this->courierInput(), 5);
+
+        $this->assertFalse($adopted);
+        $this->assertSame(777, $shipment->backlog_id);
+        $this->assertSame('created', $shipment->state);
+        $this->assertSame(300000, $shipment->declared_value);
+        $this->assertSame(5, $shipment->created_by);
+
+        $body = $this->sentBodies('PUT', '/2.0/user/backlog')[0];
+        $this->assertCount(1, $body, 'Тело — список из одного заказа.');
+        $payload = $body[0];
+        $this->assertSame((string) $order->order_number, $payload['order-num']);
+        $this->assertSame('ONLINE_COURIER', $payload['mail-type']);
+        $this->assertSame('WITH_DECLARED_VALUE', $payload['mail-category']);
+        $this->assertSame(300000, $payload['insr-value']);
+        $this->assertSame(400, $payload['mass']);
+        $this->assertTrue($payload['courier']);
+        $this->assertSame('DEFAULT', $payload['address-type-to']);
+        $this->assertSame(630099, $payload['index-to']);
+        $this->assertSame(643, $payload['mail-direct']);
+        $this->assertSame('188513', $payload['postoffice-code']);
+        $this->assertSame('Ленина', $payload['street-to']);
+        $this->assertSame('1', $payload['house-to']);
+        $this->assertSame('5', $payload['room-to']);
+        $this->assertSame('Иванов Иван', $payload['recipient-name']);
+        $this->assertSame(79990000000, $payload['tel-address'], 'Телефон — число из одних цифр.');
+        $this->assertFalse($payload['fragile']);
+        $this->assertArrayNotHasKey('customs-declaration', $payload);
+        $this->assertArrayNotHasKey('payment', $payload, 'Наложенного платежа нет: заказы предоплаченные.');
+    }
+
+    public function test_office_shipment_is_addressed_to_the_office_index_on_demand(): void
+    {
+        $this->creatable();
+        $order = $this->order('russian_post_office', ['delivery_data' => ['tariff_code' => 'ONLINE_PARCEL']]);
+
+        $this->service()->create($order, $this->courierInput([
+            'mail_type' => 'ONLINE_PARCEL',
+            'address' => ['index' => '109012', 'region' => 'Москва', 'city' => 'Москва', 'street' => '', 'house' => ''],
+        ]));
+
+        $payload = $this->sentBodies('PUT', '/2.0/user/backlog')[0][0];
+        $this->assertSame('ONLINE_PARCEL', $payload['mail-type']);
+        $this->assertSame('DEMAND', $payload['address-type-to']);
+        $this->assertSame(109012, $payload['index-to']);
+        $this->assertArrayNotHasKey('courier', $payload);
+        $this->assertArrayNotHasKey('street-to', $payload);
+    }
+
+    public function test_international_shipment_carries_the_customs_declaration(): void
+    {
+        $this->creatable();
+        $order = $this->order('international_pickup', [], ['country' => 'Германия']);
+
+        $this->service()->create($order, $this->internationalInput());
+
+        $payload = $this->sentBodies('PUT', '/2.0/user/backlog')[0][0];
+        $this->assertSame('POSTAL_PARCEL', $payload['mail-type']);
+        $this->assertSame('ORDINARY', $payload['mail-category']);
+        $this->assertSame((int) config('pochta_countries.DE'), $payload['mail-direct']);
+        $this->assertSame('10115', $payload['str-index-to']);
+        $this->assertSame('SURFACE', $payload['transport-type']);
+        $this->assertArrayNotHasKey('index-to', $payload);
+        $this->assertArrayNotHasKey('insr-value', $payload);
+
+        $customs = $payload['customs-declaration'];
+        $this->assertSame('RUB', $customs['currency']);
+        $this->assertSame('SALE_OF_GOODS', $customs['entries-type']);
+        $this->assertSame([[
+            'description' => 'Test goods', 'tnved-code' => '330790', 'amount' => 2, 'weight' => 200,
+            'value' => 150050, 'country-code' => 643,
+        ]], $customs['customs-entries'], 'Цена за единицу в копейках, ТН ВЭД из одних цифр, страна — код Почты.');
+    }
+
+    public function test_ems_to_a_foreign_country_is_marked_with_goods(): void
+    {
+        $this->creatable();
+        $order = $this->order('international_courier', [], ['country' => 'Германия']);
+
+        $this->service()->create($order, $this->internationalInput(['mail_type' => 'EMS']));
+
+        $payload = $this->sentBodies('PUT', '/2.0/user/backlog')[0][0];
+        $this->assertSame('EMS', $payload['mail-type']);
+        $this->assertTrue($payload['with-goods']);
+    }
+
+    public function test_international_order_without_customs_data_is_refused_before_any_request(): void
+    {
+        Http::fake($this->point());
+        $order = $this->order('international_pickup', [], ['country' => 'Германия']);
+
+        try {
+            $this->service()->create($order, $this->internationalInput(['customs' => ['entries' => [['description' => 'Test', 'tnved_code' => '', 'amount' => 1, 'weight' => 100, 'value' => 10]]]]));
+            $this->fail('Без кода ТН ВЭД отправление создаваться не должно.');
+        } catch (PochtaShipmentException $exception) {
+            $this->assertStringContainsString('ТН ВЭД', implode(' ', $exception->errors));
+        }
+
+        $this->assertEmpty($this->sentBodies('PUT', '/2.0/user/backlog'));
+        $this->assertSame(0, PochtaShipment::where('order_id', $order->id)->count());
+    }
+
+    public function test_unknown_country_and_missing_customs_are_refused(): void
+    {
+        Http::fake($this->point());
+        $order = $this->order('international_pickup', [], ['country' => 'Германия']);
+
+        $input = $this->internationalInput(['address' => ['country_code' => 'RU']]);
+        $input['customs']['entries'] = [];
+
+        try {
+            $this->service()->create($order, $input);
+            $this->fail('Россия не международное направление.');
+        } catch (PochtaShipmentException $exception) {
+            $this->assertStringContainsString('страну', implode(' ', $exception->errors));
+            $this->assertStringContainsString('декларац', implode(' ', $exception->errors));
+        }
+    }
+
+    public function test_courier_order_without_street_and_house_is_refused(): void
+    {
+        Http::fake($this->point());
+        $order = $this->order();
+
+        $this->expectException(PochtaShipmentException::class);
+        $this->expectExceptionMessage('улица и дом');
+        $this->service()->create($order, $this->courierInput(['address' => ['street' => '', 'house' => '']]));
+    }
+
+    public function test_too_heavy_small_packet_is_refused(): void
+    {
+        Http::fake($this->point());
+        $order = $this->order('international_pickup', [], ['country' => 'Германия']);
+
+        $this->expectException(PochtaShipmentException::class);
+        $this->expectExceptionMessage('больше допустимого');
+        $this->service()->create($order, $this->internationalInput(['mail_type' => 'SMALL_PACKET', 'mass' => 2500]));
+    }
+
+    public function test_shipment_is_refused_for_unpaid_non_pochta_and_closed_orders(): void
+    {
+        Http::fake($this->point());
+
+        $unpaid = $this->order('russian_post_courier', ['payment_status' => 'pending']);
+        $cancelled = $this->order('russian_post_courier', ['status' => 'cancelled']);
+        $cdek = $this->order('cdek_pickup');
+
+        foreach ([$unpaid, $cancelled, $cdek] as $order) {
+            try {
+                $this->service()->create($order, $this->courierInput());
+                $this->fail('Отправление не должно создаваться для заказа №'.$order->order_number);
+            } catch (PochtaShipmentException $exception) {
+                $this->assertSame(422, $exception->status);
+            }
+        }
+
+        $this->assertEmpty($this->sentBodies('PUT', '/2.0/user/backlog'));
+        $this->assertSame(0, PochtaShipment::count());
+    }
+
+    public function test_shipment_is_refused_when_one_already_exists(): void
+    {
+        $this->creatable();
+        $order = $this->order();
+        $this->service()->create($order, $this->courierInput());
+
+        try {
+            $this->service()->create($order, $this->courierInput());
+            $this->fail('Второе отправление для заказа недопустимо.');
+        } catch (PochtaShipmentException $exception) {
+            $this->assertSame(409, $exception->status);
+        }
+
+        $this->assertCount(1, $this->sentBodies('PUT', '/2.0/user/backlog'));
+    }
+
+    public function test_pochta_error_in_a_successful_response_leaves_no_local_row(): void
+    {
+        Http::fake($this->point() + [
+            '*/1.0/backlog/search*' => Http::response([]),
+            '*/2.0/user/backlog' => Http::response(['orders' => [], 'errors' => [[
+                'position' => 0, 'error-codes' => [['code' => 'EMPTY_INDEX_TO', 'description' => 'x'], ['code' => 'ILLEGAL_MASS', 'description' => 'y', 'details' => 'мало']],
+            ]]]),
+        ]);
+        $order = $this->order();
+
+        try {
+            $this->service()->create($order, $this->courierInput());
+            $this->fail('Ответ с errors — это отказ.');
+        } catch (PochtaShipmentException $exception) {
+            $this->assertStringContainsString('Почтовый индекс не указан', $exception->getMessage());
+            $this->assertStringContainsString('Масса некорректна (мало)', $exception->getMessage());
+        }
+
+        $this->assertSame(0, PochtaShipment::where('order_id', $order->id)->count());
+    }
+
+    public function test_http_failure_of_pochta_is_reported_as_unavailable(): void
+    {
+        Http::fake($this->point() + [
+            '*/1.0/backlog/search*' => Http::response([]),
+            '*/2.0/user/backlog' => Http::response(['desc' => 'boom'], 500),
+        ]);
+
+        try {
+            $this->service()->create($this->order(), $this->courierInput());
+            $this->fail();
+        } catch (PochtaShipmentException $exception) {
+            $this->assertSame(502, $exception->status);
+        }
+    }
+
+    public function test_existing_backlog_order_is_adopted_instead_of_creating_a_duplicate(): void
+    {
+        $order = $this->order();
+        Http::fake($this->point() + [
+            '*/1.0/backlog/search*' => Http::response([
+                ['id' => 555, 'order-num' => 'someone-else', 'is-deleted' => false],
+                ['id' => 556, 'order-num' => (string) $order->order_number, 'is-deleted' => true],
+                ['id' => 557, 'order-num' => (string) $order->order_number, 'is-deleted' => false, 'barcode' => 'OLD', 'mail-type' => 'ONLINE_COURIER', 'mail-category' => 'ORDINARY', 'mass' => 350],
+            ]),
+        ]);
+
+        ['shipment' => $shipment, 'adopted' => $adopted] = $this->service()->create($order, $this->courierInput());
+
+        $this->assertTrue($adopted);
+        $this->assertSame(557, $shipment->backlog_id);
+        $this->assertSame(350, $shipment->mass);
+        $this->assertEmpty($this->sentBodies('PUT', '/2.0/user/backlog'), 'Второе отправление создаваться не должно.');
+    }
+
+    public function test_no_shipment_is_created_when_the_backlog_search_fails(): void
+    {
+        Http::fake($this->point() + ['*/1.0/backlog/search*' => Http::response([], 500)]);
+
+        try {
+            $this->service()->create($this->order(), $this->courierInput());
+            $this->fail();
+        } catch (PochtaShipmentException $exception) {
+            $this->assertSame(502, $exception->status);
+        }
+
+        $this->assertEmpty($this->sentBodies('PUT', '/2.0/user/backlog'));
+    }
+
+    // ------------------------------------------------------------------ удаление
+
+    public function test_shipment_is_deleted_from_pochta_and_locally_while_in_new(): void
+    {
+        Http::fake(['*/1.0/backlog' => Http::response(['result-ids' => [777]])]);
+        $shipment = $this->created($this->order(), 777);
+
+        $this->service()->delete($shipment);
+
+        $this->assertSame([[777]], $this->sentBodies('DELETE', '/1.0/backlog'));
+        $this->assertNull(PochtaShipment::find($shipment->id));
+    }
+
+    public function test_shipment_in_a_batch_cannot_be_deleted_and_pochta_is_not_called(): void
+    {
+        $shipment = $this->created($this->order(), 778);
+        $shipment->update(['state' => 'in_batch', 'batch_name' => '1001']);
+
+        try {
+            $this->service()->delete($shipment);
+            $this->fail();
+        } catch (PochtaShipmentException $exception) {
+            $this->assertSame(409, $exception->status);
+        }
+
+        Http::assertNothingSent();
+        $this->assertNotNull(PochtaShipment::find($shipment->id));
+    }
+
+    public function test_shipment_already_gone_in_pochta_is_removed_locally_and_other_errors_keep_it(): void
+    {
+        Http::fakeSequence('*/1.0/backlog')
+            ->push(['errors' => [['error-code' => 'NOT_FOUND', 'position' => 0]]])
+            ->push(['errors' => [['error-code' => 'ACCESS_VIOLATION', 'position' => 0]]]);
+        $gone = $this->created($this->order(), 781);
+        $kept = $this->created($this->order(), 782);
+
+        $this->service()->delete($gone);
+        $this->assertNull(PochtaShipment::find($gone->id));
+
+        try {
+            $this->service()->delete($kept);
+            $this->fail();
+        } catch (PochtaShipmentException $exception) {
+            $this->assertStringContainsString('Нарушение доступа', $exception->getMessage());
+        }
+        $this->assertNotNull(PochtaShipment::find($kept->id));
+    }
+
+    // ------------------------------------------------------------------ партии
+
+    public function test_batch_that_splits_in_two_reads_back_every_barcode_and_batch(): void
+    {
+        $courier = $this->created($this->order(), 801, 'ONLINE_COURIER');
+        $office = $this->created($this->order('russian_post_office'), 802, 'ONLINE_PARCEL');
+        Http::fake([
+            '*/1.0/user/shipment*' => Http::response([
+                'batches' => [
+                    ['batch-name' => '5001', 'batch-status' => 'CREATED', 'mail-type' => 'ONLINE_COURIER', 'mail-category' => 'WITH_DECLARED_VALUE', 'shipment-count' => 1],
+                    ['batch-name' => '5002', 'batch-status' => 'CREATED', 'mail-type' => 'ONLINE_PARCEL', 'mail-category' => 'WITH_DECLARED_VALUE', 'shipment-count' => 1],
+                ],
+                'result-ids' => [801, 802],
+            ]),
+            '*/1.0/shipment/801' => Http::response(['id' => 801, 'barcode' => '80000000000801', 'batch-name' => '5001']),
+            '*/1.0/shipment/802' => Http::response(['id' => 802, 'barcode' => '80000000000802', 'batch-name' => '5002']),
+        ]);
+
+        $result = $this->service()->createBatch([$courier->id, $office->id], self::FUTURE, 3);
+
+        $this->assertSame(2, $result['moved']);
+        $this->assertCount(2, $result['batches']);
+        $this->assertSame(['5001', '5002'], PochtaBatch::orderBy('name')->pluck('name')->all());
+
+        $courier->refresh();
+        $office->refresh();
+        $this->assertSame('in_batch', $courier->state);
+        $this->assertSame('5001', $courier->batch_name);
+        $this->assertSame('80000000000801', $courier->barcode, 'ШПИ берётся из чтения отправления после партии, а не из ответа создания.');
+        $this->assertSame('5002', $office->batch_name);
+
+        $request = collect(Http::recorded())->map(fn ($pair) => $pair[0])->first(fn (Request $request) => str_contains($request->url(), '/1.0/user/shipment'));
+        $this->assertSame('POST', $request->method());
+        $this->assertSame([801, 802], $request->data());
+        $this->assertStringContainsString('sending-date='.self::FUTURE, $request->url());
+        $this->assertStringNotContainsStringIgnoringCase('balance', $request->url(), 'Онлайн-баланс не используем.');
+    }
+
+    public function test_batch_does_not_ship_the_order_or_publish_the_track_yet(): void
+    {
+        $order = $this->order();
+        $shipment = $this->created($order, 810);
+        Http::fake([
+            '*/1.0/user/shipment*' => Http::response(['batches' => [['batch-name' => '6001', 'batch-status' => 'CREATED']], 'result-ids' => [810]]),
+            '*/1.0/shipment/810' => Http::response(['barcode' => '80000000000810', 'batch-name' => '6001']),
+        ]);
+
+        $this->service()->createBatch([$shipment->id]);
+
+        $order->refresh();
+        $this->assertSame(OrderStatus::PROCESSING, $order->status);
+        $this->assertNull($order->customerTrackingNumber(), 'Посылка ещё у нас: клиенту трек не показываем.');
+        Bus::assertNotDispatched(PushOrderTracksToMoySkladJob::class);
+    }
+
+    public function test_partially_rejected_batch_keeps_the_rejected_shipment_in_new_with_the_reason(): void
+    {
+        $first = $this->created($this->order(), 820);
+        $second = $this->created($this->order(), 821);
+        Http::fake([
+            '*/1.0/user/shipment*' => Http::response([
+                'batches' => [['batch-name' => '7001', 'batch-status' => 'CREATED']],
+                'result-ids' => [820],
+                'errors' => [['error-code' => 'ILLEGAL_POSTCODE', 'position' => 1]],
+            ]),
+            '*/1.0/shipment/820' => Http::response(['barcode' => '80000000000820', 'batch-name' => '7001']),
+        ]);
+
+        $result = $this->service()->createBatch([$first->id, $second->id]);
+
+        $this->assertSame(1, $result['moved']);
+        $this->assertSame('in_batch', $first->refresh()->state);
+        $this->assertSame('created', $second->refresh()->state);
+        $this->assertStringContainsString('Индекс приемного почтового отделения в настройках и в партии отличаются', (string) $second->last_error);
+    }
+
+    public function test_batch_refused_by_pochta_changes_nothing(): void
+    {
+        $shipment = $this->created($this->order(), 830);
+        Http::fake(['*/1.0/user/shipment*' => Http::response(['errors' => [['error-code' => 'READONLY_STATE', 'position' => 0]]])]);
+
+        try {
+            $this->service()->createBatch([$shipment->id]);
+            $this->fail();
+        } catch (PochtaShipmentException $exception) {
+            $this->assertStringContainsString('Изменения в партии недопустимы', $exception->getMessage());
+        }
+
+        $this->assertSame('created', $shipment->refresh()->state);
+        $this->assertSame(0, PochtaBatch::count());
+    }
+
+    public function test_batch_is_refused_for_shipments_already_in_a_batch_and_for_a_past_date(): void
+    {
+        $shipment = $this->created($this->order(), 840);
+        $inBatch = $this->created($this->order(), 841);
+        $inBatch->update(['state' => 'in_batch', 'batch_name' => '8001']);
+
+        foreach ([[[$inBatch->id], null], [[$shipment->id], '2020-01-01']] as [$ids, $date]) {
+            try {
+                $this->service()->createBatch($ids, $date);
+                $this->fail();
+            } catch (PochtaShipmentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        Http::assertNothingSent();
+    }
+
+    // ------------------------------------------------------------------ приём партии: трек и «Отгружен»
+
+    private function batchWithShipment(array $orderExtra = [], string $barcode = '80000000000901'): array
+    {
+        $order = $this->order('russian_post_courier', $orderExtra);
+        $order->forceFill(['moysklad_order_uuid' => 'ms-uuid-1'])->saveQuietly();
+        $shipment = $this->created($order, 901);
+        $shipment->update(['state' => 'in_batch', 'batch_name' => '9001', 'barcode' => $barcode]);
+        $batch = PochtaBatch::create(['name' => '9001', 'status' => 'CREATED', 'shipments_count' => 1]);
+
+        return [$order->fresh(), $shipment->fresh(), $batch];
+    }
+
+    public function test_accepted_batch_gives_the_order_a_track_and_ships_it(): void
+    {
+        [$order, $shipment, $batch] = $this->batchWithShipment();
+        Http::fake(['*/1.0/batch/9001' => Http::response(['batch-name' => '9001', 'batch-status' => 'ACCEPTED', 'shipment-count' => 1])]);
+
+        $this->service()->syncBatch($batch);
+
+        $order->refresh();
+        $this->assertSame('ACCEPTED', $batch->refresh()->status);
+        $this->assertSame('shipped', $shipment->refresh()->state);
+        $this->assertSame('80000000000901', $order->legacy_meta['russian_post_tracking_number']);
+        $this->assertSame('80000000000901', $order->customerTrackingNumber());
+        $this->assertSame(OrderStatus::SHIPPED, $order->status);
+        Bus::assertDispatched(PushOrderTracksToMoySkladJob::class, fn ($job) => $job->orderId === $order->id);
+    }
+
+    public function test_track_is_written_without_a_full_moysklad_push(): void
+    {
+        // Заказ уже «Отгружен» (менеджер перевёл вручную): остаётся только трек, а полная выгрузка не нужна.
+        [$order, , $batch] = $this->batchWithShipment(['status' => 'shipped']);
+        Http::fake(['*/1.0/batch/9001' => Http::response(['batch-status' => 'SENT'])]);
+
+        $this->service()->syncBatch($batch);
+
+        $this->assertSame('80000000000901', $order->fresh()->legacy_meta['russian_post_tracking_number']);
+        Bus::assertDispatched(PushOrderTracksToMoySkladJob::class);
+        Bus::assertNotDispatched(SyncOrderToMoySkladJob::class);
+    }
+
+    public function test_batch_not_accepted_yet_changes_nothing_on_the_order(): void
+    {
+        [$order, $shipment, $batch] = $this->batchWithShipment();
+        Http::fake(['*/1.0/batch/9001' => Http::response(['batch-status' => 'CREATED', 'shipment-count' => 1])]);
+
+        $this->service()->syncBatch($batch);
+
+        $this->assertSame('in_batch', $shipment->refresh()->state);
+        $this->assertSame(OrderStatus::PROCESSING, $order->fresh()->status);
+        $this->assertNull($order->fresh()->customerTrackingNumber());
+        Bus::assertNotDispatched(PushOrderTracksToMoySkladJob::class);
+    }
+
+    public function test_a_different_track_typed_by_a_manager_is_not_overwritten(): void
+    {
+        [$order, $shipment, $batch] = $this->batchWithShipment(['legacy_meta' => ['russian_post_tracking_number' => 'RR123456789RU']]);
+        Http::fake(['*/1.0/batch/9001' => Http::response(['batch-status' => 'ACCEPTED'])]);
+
+        $this->service()->syncBatch($batch);
+
+        $this->assertSame('RR123456789RU', $order->fresh()->legacy_meta['russian_post_tracking_number']);
+        $this->assertStringContainsString('другой трек', (string) $shipment->refresh()->last_error);
+        Bus::assertNotDispatched(PushOrderTracksToMoySkladJob::class);
+    }
+
+    public function test_second_sync_is_idempotent(): void
+    {
+        [$order, , $batch] = $this->batchWithShipment();
+        Http::fake(['*/1.0/batch/9001' => Http::response(['batch-status' => 'ACCEPTED'])]);
+
+        $this->service()->syncBatch($batch);
+        $this->service()->syncBatch($batch->fresh());
+
+        Bus::assertDispatchedTimes(PushOrderTracksToMoySkladJob::class, 1);
+        $this->assertSame(OrderStatus::SHIPPED, $order->fresh()->status);
+    }
+
+    public function test_missing_barcode_is_read_from_pochta_before_shipping(): void
+    {
+        [$order, $shipment, $batch] = $this->batchWithShipment([], '');
+        $shipment->update(['barcode' => null]);
+        Http::fake([
+            '*/1.0/batch/9001' => Http::response(['batch-status' => 'ACCEPTED']),
+            '*/1.0/shipment/901' => Http::response(['barcode' => '80000000000999', 'batch-name' => '9001']),
+        ]);
+
+        $this->service()->syncBatch($batch);
+
+        $this->assertSame('80000000000999', $order->fresh()->legacy_meta['russian_post_tracking_number']);
+    }
+
+    public function test_missing_batch_is_reported_and_orders_are_left_alone(): void
+    {
+        [$order, $shipment, $batch] = $this->batchWithShipment();
+        Http::fake(['*/1.0/batch/9001' => Http::response(['desc' => 'not found'], 404)]);
+
+        $this->service()->syncBatch($batch);
+
+        $this->assertSame('Партия не найдена в Почте России.', $batch->refresh()->last_error);
+        $this->assertSame('in_batch', $shipment->refresh()->state);
+        $this->assertSame(OrderStatus::PROCESSING, $order->fresh()->status);
+    }
+
+    public function test_sync_command_asks_pochta_only_when_there_are_open_batches(): void
+    {
+        $this->artisan('pochta:sync-batches')->assertSuccessful();
+        Http::assertNothingSent();
+
+        $this->batchWithShipment();
+        Http::fake(['*/1.0/batch/9001' => Http::response(['batch-status' => 'CREATED'])]);
+
+        $this->artisan('pochta:sync-batches')->assertSuccessful();
+        Http::assertSentCount(1);
+    }
+
+    // ------------------------------------------------------------------ дата, электронная Ф103, документы
+
+    public function test_sending_date_can_be_changed_until_the_batch_is_accepted(): void
+    {
+        Http::fake(['*/1.0/batch/9001/sending/*' => Http::response([])]);
+        $batch = PochtaBatch::create(['name' => '9001', 'status' => 'CREATED']);
+
+        $this->service()->changeSendingDate($batch, '2030-06-20');
+
+        $this->assertSame('2030-06-20', $batch->refresh()->sending_date->toDateString());
+        Http::assertSent(fn (Request $request) => $request->method() === 'POST' && str_ends_with($request->url(), '/1.0/batch/9001/sending/2030/6/20'));
+
+        $batch->update(['status' => 'ACCEPTED']);
+        $this->expectException(PochtaShipmentException::class);
+        $this->service()->changeSendingDate($batch, '2030-06-21');
+    }
+
+    public function test_electronic_f103_is_sent_without_the_online_balance(): void
+    {
+        Http::fake(['*/1.0/batch/9001/checkin*' => Http::response(['f103-sent' => true])]);
+        $batch = PochtaBatch::create(['name' => '9001', 'status' => 'CREATED']);
+
+        $this->service()->checkin($batch);
+
+        $this->assertNotNull($batch->refresh()->f103_sent_at);
+        Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/1.0/batch/9001/checkin'));
+    }
+
+    public function test_electronic_f103_not_confirmed_by_pochta_is_an_error(): void
+    {
+        Http::fake(['*/1.0/batch/9001/checkin*' => Http::response(['f103-sent' => false])]);
+        $batch = PochtaBatch::create(['name' => '9001', 'status' => 'CREATED']);
+
+        try {
+            $this->service()->checkin($batch);
+            $this->fail();
+        } catch (PochtaShipmentException) {
+            $this->assertNull($batch->refresh()->f103_sent_at);
+        }
+    }
+
+    public function test_documents_are_proxied_as_files(): void
+    {
+        Http::fake([
+            '*/1.0/forms/9001/f103pdf' => Http::response('%PDF-1.4 f103', 200, ['Content-Type' => 'application/pdf']),
+            '*/1.0/forms/9001/zip-all' => Http::response('PK zip', 200, ['Content-Type' => 'application/zip']),
+            '*/1.0/forms/backlog/901/forms*' => Http::response('%PDF-1.4 f7', 200, ['Content-Type' => 'application/pdf']),
+        ]);
+        $batch = PochtaBatch::create(['name' => '9001', 'status' => 'CREATED']);
+        $shipment = $this->created($this->order(), 901);
+
+        $f103 = $this->service()->batchF103($batch);
+        $this->assertSame('%PDF-1.4 f103', $f103['body']);
+        $this->assertSame('application/pdf', $f103['content_type']);
+        $this->assertSame('application/zip', $this->service()->batchPackage($batch)['content_type']);
+        $this->assertSame('%PDF-1.4 f7', $this->service()->shipmentForms($shipment, self::FUTURE)['body']);
+        Http::assertSent(fn (Request $request) => str_contains($request->url(), '/1.0/forms/backlog/901/forms') && str_contains($request->url(), 'sending-date='.self::FUTURE));
+    }
+
+    public function test_document_failure_is_reported(): void
+    {
+        Http::fake(['*/1.0/forms/9001/f103pdf' => Http::response('', 404)]);
+
+        $this->expectException(PochtaShipmentException::class);
+        $this->service()->batchF103(PochtaBatch::create(['name' => '9001', 'status' => 'CREATED']));
+    }
+
+    // ------------------------------------------------------------------ разбор адреса
+
+    public function test_address_is_split_into_parts_by_pochta(): void
+    {
+        Http::fake(['*/1.0/clean/address' => Http::response([[
+            'id' => 'a1', 'index' => '630099', 'region' => 'обл Новосибирская', 'place' => 'г Новосибирск', 'street' => 'ул Ленина',
+            'house' => '1', 'room' => '5', 'quality-code' => 'GOOD', 'validation-code' => 'VALIDATED', 'address-type' => 'DEFAULT',
+        ]])]);
+
+        $parsed = app(PochtaDeliveryService::class)->parseAddress('Новосибирск', 'Ленина 1 кв 5');
+
+        $this->assertTrue($parsed['ok']);
+        $this->assertSame('630099', $parsed['index']);
+        $this->assertSame('ул Ленина', $parsed['street']);
+        $this->assertSame('1', $parsed['house']);
+        $this->assertNull($parsed['building']);
+    }
+
+    public function test_address_pochta_is_not_sure_about_is_not_ok(): void
+    {
+        Http::fake(['*/1.0/clean/address' => Http::response([['id' => 'a1', 'index' => '', 'quality-code' => 'UNDEF_03']])]);
+
+        $this->assertFalse(app(PochtaDeliveryService::class)->parseAddress('Город', 'неизвестное')['ok']);
+    }
+
+    // ------------------------------------------------------------------ админка: доступ и ответы
+
+    public function test_admin_endpoints_require_authentication(): void
+    {
+        $order = $this->order();
+
+        $this->getJson('/api/orders/'.$order->id.'/pochta/shipment')->assertUnauthorized();
+        $this->postJson('/api/pochta/batches', [])->assertUnauthorized();
+        $this->getJson('/api/pochta/shipments')->assertUnauthorized();
+    }
+
+    public function test_order_card_endpoint_returns_the_draft_then_the_shipment(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $this->creatable();
+        $order = $this->order();
+
+        $this->getJson('/api/orders/'.$order->id.'/pochta/shipment')
+            ->assertOk()
+            ->assertJsonPath('is_pochta', true)
+            ->assertJsonPath('shipment', null)
+            ->assertJsonPath('draft.mail_type', 'ONLINE_COURIER')
+            ->assertJsonPath('draft.shipping_point.index', '188513');
+
+        $this->postJson('/api/orders/'.$order->id.'/pochta/shipment', $this->courierInput())
+            ->assertCreated()
+            ->assertJsonPath('shipment.state', 'created')
+            ->assertJsonPath('shipment.order_num', (string) $order->order_number);
+    }
+
+    public function test_order_card_of_a_non_pochta_order_has_no_draft(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $order = $this->order('cdek_pickup');
+
+        $this->getJson('/api/orders/'.$order->id.'/pochta/shipment')
+            ->assertOk()
+            ->assertJsonPath('is_pochta', false)
+            ->assertJsonPath('draft', null);
+    }
+
+    public function test_creation_error_is_returned_as_a_readable_422(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        Http::fake($this->point());
+        $order = $this->order('russian_post_courier', ['payment_status' => 'pending']);
+
+        $this->postJson('/api/orders/'.$order->id.'/pochta/shipment', $this->courierInput())
+            ->assertStatus(422)
+            ->assertJsonPath('success', false)
+            ->assertJsonPath('message', 'Отправление создаётся только после успешной оплаты.');
+    }
+
+    public function test_batch_and_f103_actions_need_an_explicit_confirmation(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $shipment = $this->created($this->order(), 950);
+        $batch = PochtaBatch::create(['name' => '9501', 'status' => 'CREATED']);
+
+        $this->postJson('/api/pochta/batches', ['shipment_ids' => [$shipment->id]])->assertStatus(422);
+        $this->postJson('/api/pochta/batches/9501/checkin', [])->assertStatus(422);
+
+        Http::assertNothingSent();
+        $this->assertSame('created', $shipment->refresh()->state);
+        $this->assertNull($batch->refresh()->f103_sent_at);
+    }
+
+    public function test_pending_list_shows_only_paid_pochta_orders_that_are_not_shipped(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $pending = $this->order();
+        $inNew = $this->order('russian_post_office');
+        $this->created($inNew, 960, 'ONLINE_PARCEL');
+        $unpaid = $this->order('russian_post_courier', ['payment_status' => 'pending']);
+        $other = $this->order('cdek_pickup');
+        $inBatch = $this->order();
+        $this->created($inBatch, 961)->update(['state' => 'in_batch', 'batch_name' => '1']);
+        $old = $this->order();
+        $old->forceFill(['created_at' => now()->subDays(200)])->saveQuietly();
+
+        $ids = collect($this->getJson('/api/pochta/shipments?tab=pending')->assertOk()->json('rows'))->pluck('order_id');
+
+        $this->assertTrue($ids->contains($pending->id));
+        $this->assertTrue($ids->contains($inNew->id), 'Отправление в «Новых» остаётся в списке до формирования партии.');
+        foreach ([$unpaid, $other, $inBatch, $old] as $excluded) {
+            $this->assertFalse($ids->contains($excluded->id), 'Заказ №'.$excluded->order_number.' в «К отправке» не нужен.');
+        }
+    }
+
+    public function test_shipped_tab_and_batches_tab_list_batched_shipments(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $order = $this->order();
+        $this->created($order, 970)->update(['state' => 'in_batch', 'batch_name' => '9701', 'barcode' => '80000000009701']);
+        PochtaBatch::create(['name' => '9701', 'status' => 'CREATED', 'shipments_count' => 1, 'sending_date' => self::FUTURE]);
+
+        $rows = collect($this->getJson('/api/pochta/shipments?tab=shipped')->assertOk()->json('rows'));
+        $this->assertSame('80000000009701', $rows->firstWhere('order_id', $order->id)['barcode']);
+
+        $batches = collect($this->getJson('/api/pochta/batches')->assertOk()->json('rows'));
+        $batch = $batches->firstWhere('name', '9701');
+        $this->assertSame('CREATED', $batch['status']);
+        $this->assertSame('80000000009701', $batch['shipments'][0]['barcode']);
+    }
+
+    public function test_documents_endpoint_returns_the_pdf(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        Http::fake(['*/1.0/forms/9001/f103pdf' => Http::response('%PDF-1.4 f103', 200, ['Content-Type' => 'application/pdf'])]);
+        PochtaBatch::create(['name' => '9001', 'status' => 'CREATED']);
+
+        $this->get('/api/pochta/batches/9001/f103')
+            ->assertOk()
+            ->assertHeader('Content-Type', 'application/pdf');
+    }
+}

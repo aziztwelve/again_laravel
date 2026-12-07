@@ -1,0 +1,944 @@
+<?php
+
+namespace App\Services\Delivery\Pochta;
+
+use App\Enums\OrderStatus;
+use App\Jobs\PushOrderTracksToMoySkladJob;
+use App\Models\Country;
+use App\Models\Order;
+use App\Models\PochtaBatch;
+use App\Models\PochtaShipment;
+use App\Services\Delivery\Cdek\CdekParcel;
+use App\Services\Delivery\PochtaDeliveryService;
+use App\Services\Order\OrderCreationService;
+use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Throwable;
+
+/**
+ * Оформление отправлений Почты России из админки: заказ → «Новые» кабинета Почты → партия → Ф103 → приём в отделении.
+ *
+ * Работает через API «Отправка» (otpravka-api.pochta.ru), тот же, что считает тарифы на сайте.
+ * Всё, что создаёт записи в Почте, вызывается только по действию менеджера. Удалить отправление из Почты можно,
+ * пока оно в «Новых»; партию Почта не отменяет, поэтому её формирование — отдельное подтверждаемое действие.
+ *
+ * Трек (ШПИ) попадает в заказ и к клиенту, а заказ получает «Отгружен», только когда партию приняли в отделении
+ * (статус партии ACCEPTED/SENT): до этого посылка ещё у нас.
+ */
+class PochtaShipmentService
+{
+    /** Статусы заказа, в которых отправление уже не нужно: заказ закрыт, отменён или возвращён. */
+    private const CLOSED_ORDER_STATUSES = [
+        OrderStatus::CANCELLED, OrderStatus::DELIVERED, OrderStatus::PRODUCT_RETURN, OrderStatus::RETURN_PAYMENT,
+    ];
+
+    /** Заказ в этих статусах получает «Отгружен», когда партию приняли в отделении. */
+    private const SHIPPABLE_ORDER_STATUSES = [OrderStatus::NEW, OrderStatus::APPROVED, OrderStatus::PROCESSING];
+
+    /** Часть адреса получателя → поле API. Пустые части не отправляем. */
+    private const ADDRESS_PARTS = [
+        'street' => 'street-to', 'house' => 'house-to', 'room' => 'room-to', 'building' => 'building-to',
+        'corpus' => 'corpus-to', 'letter' => 'letter-to', 'slash' => 'slash-to', 'location' => 'location-to',
+        'area' => 'area-to', 'hotel' => 'hotel-to',
+    ];
+
+    public function __construct(private PochtaDeliveryService $delivery)
+    {
+    }
+
+    // ------------------------------------------------------------------ состояние заказа
+
+    public function isPochtaOrder(Order $order): bool
+    {
+        return in_array($order->loadMissing('deliveryMethod')->deliveryMethod?->code, PochtaDeliveryService::METHOD_CODES, true);
+    }
+
+    /** Почему по заказу нельзя создать отправление, или null. */
+    public function blocker(Order $order): ?string
+    {
+        if (! $this->isPochtaOrder($order)) {
+            return 'Для заказа не выбрана доставка Почтой России.';
+        }
+        if (! $this->delivery->enabled()) {
+            return 'Интеграция с Почтой России не настроена.';
+        }
+        if (! $order->isPaid()) {
+            return 'Отправление создаётся только после успешной оплаты.';
+        }
+        if (in_array($order->status, self::CLOSED_ORDER_STATUSES, true)) {
+            return 'Заказ закрыт или отменён: отправление не создаётся.';
+        }
+
+        return null;
+    }
+
+    /**
+     * Точка сдачи аккаунта: индекс, который Почта ждёт в `postoffice-code`. Если индекс задан в настройках — он,
+     * иначе первая действующая точка из личного кабинета (GET /1.0/user-shipping-points).
+     *
+     * @return array{index: string, address: ?string}
+     */
+    public function shippingPoint(): array
+    {
+        $configured = preg_replace('/\D/', '', (string) $this->delivery->setting('index_from'));
+        if ($configured !== '') {
+            return ['index' => $configured, 'address' => null];
+        }
+
+        return Cache::remember('pochta:shipping-point', now()->addHour(), function () {
+            $result = $this->delivery->client()->request('GET', '/1.0/user-shipping-points');
+            if (! $result['successful']) {
+                throw new PochtaShipmentException('Не удалось получить точку сдачи из личного кабинета Почты России.', 502);
+            }
+
+            $point = collect((array) $result['data'])
+                ->first(fn ($item) => is_array($item) && ($item['enabled'] ?? false) && ! ($item['temporary'] ?? false) && filled($item['operator-postcode'] ?? null));
+            if (! $point) {
+                throw new PochtaShipmentException('В личном кабинете Почты России нет действующей точки сдачи.', 422);
+            }
+
+            return ['index' => (string) $point['operator-postcode'], 'address' => $point['ops-address'] ?? null];
+        });
+    }
+
+    // ------------------------------------------------------------------ черновик отправления
+
+    /**
+     * Что подставить в форму «Создать отправление»: вид отправления, вес, ценность, получатель, адрес и таможенная
+     * декларация. Менеджер правит всё; заказы без данных доставки (созданные в админке) тоже получают разумные значения.
+     *
+     * @return array<string, mixed>
+     */
+    public function draft(Order $order): array
+    {
+        $order->loadMissing(['deliveryMethod', 'address', 'items.product', 'items.variant', 'client.profile']);
+
+        $code = (string) $order->deliveryMethod?->code;
+        $method = (array) $this->delivery->setting('methods.'.$code, []);
+        $international = (bool) ($method['international'] ?? false);
+        $office = ($method['delivery_type'] ?? null) === 'office';
+        $delivery = is_array($order->delivery_data) ? $order->delivery_data : [];
+        $address = $order->address;
+        $profile = $order->client?->profile;
+
+        $items = $this->parcelItems($order);
+        $parcel = $this->delivery->parcel($items);
+        $products = array_values($method['products'] ?? []);
+        $allowed = array_values(array_filter($products, fn (array $product) => ! isset($product['max_mass']) || $parcel['mass'] <= $product['max_mass']));
+        $chosen = collect($allowed)->firstWhere('mail_type', $delivery['tariff_code'] ?? null) ?? ($allowed[0] ?? $products[0] ?? null);
+
+        $declared = ! $international && ($chosen['declared'] ?? false) ? $parcel['declared'] : 0;
+
+        $countryName = trim((string) ($address?->country ?? ''));
+        $countryCode = strtoupper((string) ($delivery['destination']['country_code'] ?? $this->countryCodeByName($countryName) ?? ($international ? '' : 'RU')));
+
+        $officeAddress = $delivery['pvz']['address'] ?? null;
+        $rawIndex = trim((string) ($delivery['pvz']['code'] ?? $delivery['destination']['index'] ?? $address?->postal_code ?? ''));
+        // Российский индекс — шесть цифр; зарубежный может быть с буквами и пробелом («SW1A 1AA»), его не трогаем.
+        $index = $international ? $rawIndex : preg_replace('/\D/', '', $rawIndex);
+
+        $data = [
+            'order_num' => $this->orderNum($order),
+            'method_code' => $code,
+            'method_name' => $order->deliveryMethod?->name,
+            'international' => $international,
+            'delivery_type' => $method['delivery_type'] ?? null,
+            'products' => array_map(fn (array $product) => [
+                'mail_type' => $product['mail_type'],
+                'name' => $product['name'],
+                'max_mass' => $product['max_mass'] ?? null,
+                'declared' => (bool) ($product['declared'] ?? false),
+            ], $products),
+            'mail_type' => $chosen['mail_type'] ?? null,
+            'mass' => $parcel['mass'],
+            'declared_value' => $declared > 0 ? round($declared / 100, 2) : 0,
+            'recipient' => [
+                'surname' => trim((string) ($address?->recipient_last_name ?: $profile?->last_name)),
+                'given_name' => trim((string) ($address?->recipient_first_name ?: $profile?->first_name)),
+                'middle_name' => trim((string) ($address?->recipient_middle_name ?: $profile?->middle_name)),
+                'phone' => trim((string) ($address?->recipient_phone ?: $profile?->phone ?: $order->client?->phone)),
+            ],
+            'address' => [
+                'type' => $office ? 'DEMAND' : 'DEFAULT',
+                'country' => $countryName,
+                'country_code' => $countryCode,
+                'index' => $index,
+                'region' => trim((string) ($address?->region)),
+                'city' => trim((string) ($address?->city)),
+                'line' => trim((string) ($officeAddress ?? $address?->address)),
+                'street' => '', 'house' => '', 'room' => '', 'building' => '', 'corpus' => '',
+                'letter' => '', 'slash' => '', 'location' => '', 'area' => '', 'hotel' => '',
+            ],
+            'office' => $office ? ['index' => $index, 'address' => $officeAddress] : null,
+            'customs' => $international ? $this->draftCustoms($order) : null,
+            'blocker' => $this->blocker($order),
+        ];
+
+        try {
+            $data['shipping_point'] = $this->shippingPoint();
+        } catch (Throwable) {
+            $data['shipping_point'] = null;
+        }
+
+        return $data;
+    }
+
+    /** @return array<string, mixed> */
+    private function draftCustoms(Order $order): array
+    {
+        $fallback = (array) $this->delivery->setting('default_package', []);
+
+        return [
+            'entries_type' => 'SALE_OF_GOODS',
+            'currency' => 'RUB',
+            'entries' => $order->items->map(fn ($item) => [
+                'description' => trim((string) ($item->product?->name ?? $item->legacy_name ?? 'Товар')),
+                'amount' => max(1, (int) $item->quantity),
+                'weight' => CdekParcel::measure([
+                    'weight' => CdekParcel::firstPositive($item->variant?->weight, $item->product?->weight),
+                ], $fallback)['weight'],
+                // Рубли за единицу: в копейки переводится при отправке.
+                'value' => round((float) $item->price, 2),
+                'country_code' => (string) $this->delivery->setting('customs.country', 'RU'),
+                'tnved_code' => (string) $this->delivery->setting('customs.tnved', ''),
+            ])->values()->all(),
+        ];
+    }
+
+    /**
+     * Вес в граммах и объявленная ценность в копейках по позициям заказа (то же, что считает тариф на сайте).
+     *
+     * @return array{mass: int, declared: int}
+     */
+    public function estimate(Order $order): array
+    {
+        $parcel = $this->delivery->parcel($this->parcelItems($order));
+
+        return ['mass' => $parcel['mass'], 'declared' => $parcel['declared']];
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    private function parcelItems(Order $order): array
+    {
+        $order->loadMissing('items.product', 'items.variant');
+
+        return $order->items->map(fn ($item) => [
+            'name' => $item->product?->name ?? $item->legacy_name ?? 'Товар',
+            'price' => (float) $item->price,
+            'quantity' => max(1, (int) $item->quantity),
+            'weight' => CdekParcel::firstPositive($item->variant?->weight, $item->product?->weight),
+            'length' => CdekParcel::firstPositive($item->variant?->length, $item->product?->length),
+            'width' => CdekParcel::firstPositive($item->variant?->width, $item->product?->width),
+            'height' => CdekParcel::firstPositive($item->variant?->height, $item->product?->height),
+        ])->all();
+    }
+
+    // ------------------------------------------------------------------ создание и удаление
+
+    /**
+     * Создаёт отправление в «Новых» кабинета Почты. Действие обратимо: пока отправление не попало в партию, его
+     * можно удалить (delete()). Если по этому номеру заказа в «Новых» уже есть запись (прошлый запрос оборвался
+     * после ответа Почты), она привязывается к заказу, а второе отправление не создаётся.
+     *
+     * @param  array<string, mixed>  $input  вид отправления, вес, ценность, получатель, адрес, декларация (см. draft())
+     * @return array{shipment: PochtaShipment, adopted: bool}
+     *
+     * @throws PochtaShipmentException
+     */
+    public function create(Order $order, array $input, ?int $userId = null): array
+    {
+        if ($reason = $this->blocker($order)) {
+            throw new PochtaShipmentException($reason);
+        }
+
+        $lock = Cache::lock('pochta:order:'.$order->id, 60);
+        if (! $lock->get()) {
+            throw new PochtaShipmentException('Отправление для этого заказа уже создаётся. Подождите несколько секунд.', 409);
+        }
+
+        try {
+            if (PochtaShipment::query()->where('order_id', $order->id)->exists()) {
+                throw new PochtaShipmentException('Для заказа уже создано отправление в Почте России.', 409);
+            }
+
+            $payload = $this->buildPayload($order, $input, $this->shippingPoint()['index']);
+
+            if ($found = $this->findInBacklog($payload['order-num'])) {
+                return ['shipment' => $this->store($order, $payload, $found, $userId), 'adopted' => true];
+            }
+
+            $data = $this->call('PUT', '/2.0/user/backlog', [$payload]);
+            $created = collect((array) ($data['orders'] ?? []))->first(fn ($row) => is_array($row) && isset($row['result-id']));
+            if (! $created) {
+                $this->failWithErrors($data, 'Почта России не создала отправление.');
+            }
+
+            try {
+                return ['shipment' => $this->store($order, $payload, ['id' => (int) $created['result-id'], 'barcode' => $created['barcode'] ?? null], $userId), 'adopted' => false];
+            } catch (Throwable $exception) {
+                // Запись в Почте уже есть, а у нас сохранить её не удалось: убираем её, иначе повтор создал бы дубль.
+                Log::error('Pochta: отправление создано, но не сохранено, удаляю его в Почте', ['order_id' => $order->id, 'error' => $exception->getMessage()]);
+                $this->delivery->client()->request('DELETE', '/1.0/backlog', [(int) $created['result-id']]);
+
+                throw $exception;
+            }
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Удаляет отправление из «Новых» кабинета Почты. После формирования партии это невозможно.
+     *
+     * @throws PochtaShipmentException
+     */
+    public function delete(PochtaShipment $shipment): void
+    {
+        if (! $shipment->isDeletable() || ! $shipment->backlog_id) {
+            throw new PochtaShipmentException('Отправление уже в партии. Удалить его из Почты можно только в кабинете otpravka.pochta.ru, пока партию не приняли в отделении.', 409);
+        }
+
+        $result = $this->delivery->client()->request('DELETE', '/1.0/backlog', [(int) $shipment->backlog_id]);
+        $data = (array) $result['data'];
+
+        if (! $result['successful']) {
+            throw new PochtaShipmentException($this->failureText($result, 'Почта России не удалила отправление.'), $result['status'] >= 500 ? 502 : 422);
+        }
+
+        $removed = in_array((int) $shipment->backlog_id, array_map('intval', (array) ($data['result-ids'] ?? [])), true);
+        // Записи уже нет в Почте (её удалили в кабинете): у нас она тоже не нужна.
+        $gone = collect((array) ($data['errors'] ?? []))->contains(fn ($error) => ($error['error-code'] ?? null) === 'NOT_FOUND');
+        if (! $removed && ! $gone) {
+            $this->failWithErrors($data, 'Почта России не удалила отправление.');
+        }
+
+        $shipment->delete();
+    }
+
+    /** Отправление в «Новых» с таким номером заказа: прошлый запрос мог оборваться после ответа Почты. */
+    private function findInBacklog(string $orderNum): ?array
+    {
+        $result = $this->delivery->client()->request('GET', '/1.0/backlog/search', query: ['query' => $orderNum]);
+        if (! $result['successful']) {
+            // Поиск не отвечает — не гадаем: создание без проверки может дать дубль.
+            throw new PochtaShipmentException($this->failureText($result, 'Не удалось проверить «Новые» в кабинете Почты России.'), 502);
+        }
+
+        return collect((array) $result['data'])->first(
+            fn ($row) => is_array($row) && ($row['order-num'] ?? null) === $orderNum && ! ($row['is-deleted'] ?? false) && isset($row['id']),
+        );
+    }
+
+    /** @param array<string, mixed> $remote  id и barcode отправления в Почте */
+    private function store(Order $order, array $payload, array $remote, ?int $userId): PochtaShipment
+    {
+        return PochtaShipment::query()->create([
+            'order_id' => $order->id,
+            'backlog_id' => (int) $remote['id'],
+            'order_num' => $payload['order-num'],
+            'barcode' => filled($remote['barcode'] ?? null) ? (string) $remote['barcode'] : null,
+            'state' => PochtaShipment::CREATED,
+            'mail_type' => $remote['mail-type'] ?? $payload['mail-type'],
+            'mail_category' => $remote['mail-category'] ?? $payload['mail-category'],
+            'mass' => (int) ($remote['mass'] ?? $payload['mass']),
+            'declared_value' => (int) ($remote['insr-value'] ?? $payload['insr-value'] ?? 0),
+            'request' => $payload,
+            'created_by' => $userId,
+        ]);
+    }
+
+    // ------------------------------------------------------------------ тело запроса
+
+    /**
+     * Тело заказа для PUT /2.0/user/backlog. Проверяет всё, что Почта всё равно отклонила бы, чтобы менеджер увидел
+     * причину сразу и по-русски.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array<string, mixed>
+     *
+     * @throws PochtaShipmentException
+     */
+    public function buildPayload(Order $order, array $input, string $postofficeCode): array
+    {
+        $order->loadMissing('deliveryMethod');
+        $method = $this->isPochtaOrder($order) ? (array) $this->delivery->setting('methods.'.$order->deliveryMethod->code, []) : [];
+        if ($method === []) {
+            throw new PochtaShipmentException('Для заказа не выбрана доставка Почтой России.');
+        }
+        $international = (bool) ($method['international'] ?? false);
+        $problems = [];
+
+        $product = collect($method['products'] ?? [])->firstWhere('mail_type', (string) ($input['mail_type'] ?? ''));
+        if (! $product) {
+            throw new PochtaShipmentException('Вид отправления не подходит для выбранного способа доставки.');
+        }
+
+        $mass = (int) ($input['mass'] ?? 0);
+        if ($mass < 1) {
+            $problems[] = 'Укажите вес отправления в граммах.';
+        } elseif (isset($product['max_mass']) && $mass > $product['max_mass']) {
+            $problems[] = sprintf('Вес %d г больше допустимого для «%s» (%d г). Выберите другой вид отправления.', $mass, $product['name'], $product['max_mass']);
+        }
+
+        $declared = (int) round((float) ($input['declared_value'] ?? 0) * 100);
+        $withDeclared = ! $international && ($product['declared'] ?? false);
+        if ($withDeclared && $declared < 1) {
+            $problems[] = 'Для этого вида отправления нужна объявленная ценность.';
+        }
+
+        $recipient = (array) ($input['recipient'] ?? []);
+        $surname = trim((string) ($recipient['surname'] ?? ''));
+        $given = trim((string) ($recipient['given_name'] ?? ''));
+        $middle = trim((string) ($recipient['middle_name'] ?? ''));
+        if ($surname === '' || $given === '') {
+            $problems[] = 'Укажите фамилию и имя получателя.';
+        }
+        $phone = preg_replace('/\D/', '', (string) ($recipient['phone'] ?? ''));
+        if (strlen($phone) < 10) {
+            $problems[] = 'Укажите телефон получателя (не меньше 10 цифр).';
+        }
+
+        $address = (array) ($input['address'] ?? []);
+        $clean = fn (string $key) => trim((string) ($address[$key] ?? ''));
+        $city = $clean('city');
+        $region = $clean('region') ?: $city;
+        if ($city === '') {
+            $problems[] = 'Укажите населённый пункт получателя.';
+        }
+
+        $payload = [
+            'order-num' => $this->orderNum($order),
+            'mail-type' => $product['mail_type'],
+            'mail-category' => $withDeclared ? 'WITH_DECLARED_VALUE' : ($product['category'] ?? 'ORDINARY'),
+            'mass' => $mass,
+            'fragile' => false,
+            'tariff-count' => 1,
+            'postoffice-code' => $postofficeCode,
+            'recipient-name' => trim(implode(' ', array_filter([$surname, $given, $middle]))),
+            'surname' => $surname,
+            'given-name' => $given,
+            'tel-address' => (int) $phone,
+            'place-to' => $city,
+            'region-to' => $region,
+        ];
+        if ($middle !== '') {
+            $payload['middle-name'] = $middle;
+        }
+        if ($withDeclared && $declared > 0) {
+            $payload['insr-value'] = $declared;
+        }
+        if ($product['courier'] ?? false) {
+            $payload['courier'] = true;
+        }
+
+        if ($international) {
+            $country = strtoupper($clean('country_code'));
+            $direct = $country !== '' && $country !== 'RU' ? config('pochta_countries.'.$country) : null;
+            if (! $direct) {
+                $problems[] = 'Выберите страну получателя: Почта России не оформляет отправление в эту страну.';
+            }
+            $postcode = $clean('index');
+            if ($postcode === '') {
+                $problems[] = 'Укажите почтовый индекс получателя.';
+            }
+            if ($clean('street') === '') {
+                $problems[] = 'Укажите адрес получателя (улица, дом).';
+            }
+
+            $payload += [
+                'mail-direct' => (int) $direct,
+                'str-index-to' => $postcode,
+                'address-type-to' => 'DEFAULT',
+                'transport-type' => $product['transport'] ?? 'SURFACE',
+                // Международный адрес часто идёт одной строкой, а «дом» Почта требует всегда.
+                'house-to' => $clean('house') !== '' ? $clean('house') : '-',
+            ];
+            if ($product['mail_type'] === 'EMS') {
+                $payload['with-goods'] = true;
+            }
+            $payload['customs-declaration'] = $this->customsDeclaration((array) ($input['customs'] ?? []), $problems);
+        } else {
+            $index = preg_replace('/\D/', '', $clean('index'));
+            if (strlen($index) !== 6) {
+                $problems[] = 'Укажите шестизначный почтовый индекс получателя.';
+            }
+            $type = ($method['delivery_type'] ?? null) === 'office' ? 'DEMAND' : 'DEFAULT';
+            if ($type === 'DEFAULT' && ($clean('street') === '' || $clean('house') === '')) {
+                $problems[] = 'Для курьерской доставки нужны улица и дом: нажмите «Проверить адрес» или впишите их.';
+            }
+            if ($region === '') {
+                $problems[] = 'Укажите регион получателя.';
+            }
+
+            $payload += [
+                'mail-direct' => (int) config('pochta_countries.RU', 643),
+                'index-to' => (int) $index,
+                'address-type-to' => $type,
+            ];
+        }
+
+        foreach (self::ADDRESS_PARTS as $part => $field) {
+            if (! isset($payload[$field]) && $clean($part) !== '') {
+                $payload[$field] = $clean($part);
+            }
+        }
+
+        if ($problems) {
+            throw new PochtaShipmentException(count($problems) === 1 ? $problems[0] : 'Проверьте данные отправления.', 422, array_values(array_unique($problems)));
+        }
+
+        return $payload;
+    }
+
+    /**
+     * Таможенная декларация международного отправления.
+     *
+     * @param  array<string, mixed>  $customs
+     * @param  array<int, string>  $problems
+     * @return array<string, mixed>
+     */
+    private function customsDeclaration(array $customs, array &$problems): array
+    {
+        $entries = [];
+        foreach (array_values((array) ($customs['entries'] ?? [])) as $number => $entry) {
+            $label = 'Декларация, позиция '.($number + 1).': ';
+            $description = trim((string) ($entry['description'] ?? ''));
+            $tnved = preg_replace('/\D/', '', (string) ($entry['tnved_code'] ?? ''));
+            $origin = strtoupper(trim((string) ($entry['country_code'] ?? 'RU'))) ?: 'RU';
+            $amount = (int) ($entry['amount'] ?? 0);
+            $weight = (int) ($entry['weight'] ?? 0);
+
+            if ($description === '') {
+                $problems[] = $label.'укажите наименование товара.';
+            }
+            if (strlen($tnved) < 6 || strlen($tnved) > 10) {
+                $problems[] = $label.'укажите код ТН ВЭД (от 6 до 10 цифр).';
+            }
+            if ($amount < 1) {
+                $problems[] = $label.'укажите количество.';
+            }
+            if ($weight < 1) {
+                $problems[] = $label.'укажите вес в граммах.';
+            }
+            if (! config('pochta_countries.'.$origin)) {
+                $problems[] = $label.'неизвестная страна происхождения.';
+            }
+
+            $entries[] = [
+                'description' => $description,
+                'tnved-code' => $tnved,
+                'amount' => $amount,
+                'weight' => $weight,
+                // Цена за единицу в копейках, как в справочнике Почты.
+                'value' => (int) round((float) ($entry['value'] ?? 0) * 100),
+                'country-code' => (int) config('pochta_countries.'.$origin, 0),
+            ];
+        }
+        if (! $entries) {
+            $problems[] = 'Для международного отправления нужна таможенная декларация: добавьте хотя бы одну позицию.';
+        }
+
+        return [
+            'currency' => 'RUB',
+            'entries-type' => (string) ($customs['entries_type'] ?? 'SALE_OF_GOODS') ?: 'SALE_OF_GOODS',
+            'customs-entries' => $entries,
+        ];
+    }
+
+    // ------------------------------------------------------------------ партии
+
+    /**
+     * Собирает партию из отправлений в «Новых». Почта сама делит их на несколько партий, если вид или категория
+     * отличаются. ШПИ присваивается при формировании, поэтому каждое отправление читается из Почты заново.
+     *
+     * @param  array<int, int>  $shipmentIds
+     * @return array{batches: array<int, PochtaBatch>, moved: int, errors: array<int, string>}
+     *
+     * @throws PochtaShipmentException
+     */
+    public function createBatch(array $shipmentIds, ?string $sendingDate = null, ?int $userId = null): array
+    {
+        $shipments = PochtaShipment::query()->whereIn('id', array_unique($shipmentIds))->orderBy('id')->get();
+        if ($shipments->isEmpty() || $shipments->count() !== count(array_unique($shipmentIds))) {
+            throw new PochtaShipmentException('Выберите отправления для партии: часть записей не найдена.');
+        }
+        $busy = $shipments->reject(fn (PochtaShipment $shipment) => $shipment->isDeletable() && $shipment->backlog_id);
+        if ($busy->isNotEmpty()) {
+            throw new PochtaShipmentException('Эти заказы уже в партии: '.$busy->pluck('order_num')->implode(', ').'.', 409);
+        }
+
+        $date = $sendingDate ? Carbon::parse($sendingDate)->startOfDay() : null;
+        if ($date && $date->lt(now()->startOfDay())) {
+            throw new PochtaShipmentException('Дата сдачи в отделение не может быть в прошлом.');
+        }
+
+        $lock = Cache::lock('pochta:batch', 120);
+        if (! $lock->get()) {
+            throw new PochtaShipmentException('Партия уже формируется. Подождите минуту.', 409);
+        }
+
+        try {
+            $ids = $shipments->pluck('backlog_id')->map(fn ($id) => (int) $id)->values()->all();
+            $data = $this->call('POST', '/1.0/user/shipment', $ids, $date ? ['sending-date' => $date->toDateString()] : []);
+
+            $moved = array_map('intval', (array) ($data['result-ids'] ?? []));
+            $errors = $this->errorTexts($data);
+            if (! $moved) {
+                $this->failWithErrors($data, 'Почта России не сформировала партию.');
+            }
+
+            $batches = [];
+            foreach ((array) ($data['batches'] ?? []) as $row) {
+                if (! is_array($row) || ! filled($row['batch-name'] ?? null)) {
+                    continue;
+                }
+                $batches[(string) $row['batch-name']] = PochtaBatch::query()->updateOrCreate(['name' => (string) $row['batch-name']], [
+                    'sending_date' => $date?->toDateString() ?? $this->batchDate($row),
+                    'mail_type' => $row['mail-type'] ?? null,
+                    'mail_category' => $row['mail-category'] ?? null,
+                    'shipments_count' => (int) ($row['shipment-count'] ?? 0),
+                    'status' => $row['batch-status'] ?? 'CREATED',
+                    'synced_at' => now(),
+                    'created_by' => $userId,
+                ]);
+            }
+
+            foreach ($shipments->values() as $position => $shipment) {
+                if (in_array((int) $shipment->backlog_id, $moved, true)) {
+                    $this->placeInBatch($shipment, $batches);
+                } else {
+                    // Почта не взяла это отправление: причина остаётся на нём, оно по-прежнему в «Новых».
+                    $shipment->update(['last_error' => implode(' ', $this->errorTexts($data, $position)) ?: null]);
+                }
+            }
+
+            return ['batches' => array_values($batches), 'moved' => count($moved), 'errors' => $errors];
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /** Читает отправление из Почты: у него теперь есть ШПИ и имя партии. */
+    private function placeInBatch(PochtaShipment $shipment, array $batches): void
+    {
+        $info = $this->shipmentInfo((int) $shipment->backlog_id);
+        $name = $info['batch-name'] ?? (count($batches) === 1 ? array_key_first($batches) : null);
+
+        $shipment->update([
+            'state' => PochtaShipment::IN_BATCH,
+            'batch_name' => $name,
+            'barcode' => filled($info['barcode'] ?? null) ? (string) $info['barcode'] : $shipment->barcode,
+            'last_error' => $name === null ? 'Партия сформирована, но Почта не назвала её для этого заказа. Нажмите «Обновить» на вкладке «Партии».' : null,
+        ]);
+    }
+
+    /** @return array<string, mixed>|null */
+    private function shipmentInfo(int $backlogId): ?array
+    {
+        $result = $this->delivery->client()->request('GET', '/1.0/shipment/'.$backlogId);
+
+        return $result['successful'] && is_array($result['data']) && $result['data'] !== [] ? $result['data'] : null;
+    }
+
+    private function batchDate(array $row): ?string
+    {
+        $date = (string) ($row['list-number-date'] ?? '');
+
+        return preg_match('/^\d{4}-\d{2}-\d{2}/', $date) ? substr($date, 0, 10) : null;
+    }
+
+    /** Новый день сдачи в отделение. Почта меняет его, пока партию не приняли. */
+    public function changeSendingDate(PochtaBatch $batch, string $date): PochtaBatch
+    {
+        $day = Carbon::parse($date)->startOfDay();
+        if ($day->lt(now()->startOfDay())) {
+            throw new PochtaShipmentException('Дата сдачи в отделение не может быть в прошлом.');
+        }
+        if ($batch->isHandedOver()) {
+            throw new PochtaShipmentException('Партию уже приняли в отделении: дату не изменить.', 409);
+        }
+
+        $data = $this->call('POST', sprintf('/1.0/batch/%s/sending/%d/%d/%d', rawurlencode($batch->name), $day->year, $day->month, $day->day));
+        $this->failIfErrorCode($data, 'Почта России не изменила дату сдачи.');
+
+        $batch->update(['sending_date' => $day->toDateString()]);
+
+        return $batch->refresh();
+    }
+
+    /**
+     * Электронная Ф103: Почта отправляет её в отделение по e-mail. Деньги с онлайн-баланса здесь не списываются
+     * (параметр useOnlineBalance не передаётся), оплата остаётся на усмотрение сотрудников.
+     */
+    public function checkin(PochtaBatch $batch): PochtaBatch
+    {
+        $data = $this->call('POST', '/1.0/batch/'.rawurlencode($batch->name).'/checkin');
+        $this->failIfErrorCode($data, 'Почта России не отправила электронную Ф103.');
+        if (! ($data['f103-sent'] ?? false)) {
+            throw new PochtaShipmentException('Почта России не подтвердила отправку электронной Ф103.', 502);
+        }
+
+        $batch->update(['f103_sent_at' => now()]);
+
+        return $batch->refresh();
+    }
+
+    // ------------------------------------------------------------------ документы
+
+    /** @return array{body: string, content_type: string, filename: string} */
+    public function batchF103(PochtaBatch $batch): array
+    {
+        return $this->file('/1.0/forms/'.rawurlencode($batch->name).'/f103pdf', [], 'application/pdf', 'f103-'.$batch->name.'.pdf');
+    }
+
+    /** Архив партии: Ф103, Ф7п/Ф112/Ф22 и таблица заказов. */
+    public function batchPackage(PochtaBatch $batch): array
+    {
+        return $this->file('/1.0/forms/'.rawurlencode($batch->name).'/zip-all', [], 'application/zip', 'pochta-'.$batch->name.'.zip');
+    }
+
+    /** Ярлык (Ф7п или Е-1) одного заказа: до формирования партии и после него. */
+    public function shipmentForms(PochtaShipment $shipment, ?string $sendingDate = null): array
+    {
+        if (! $shipment->backlog_id) {
+            throw new PochtaShipmentException('У отправления нет номера в Почте.');
+        }
+
+        $date = $sendingDate ? Carbon::parse($sendingDate)->toDateString() : ($shipment->batch?->sending_date?->toDateString() ?? now()->toDateString());
+        $path = $shipment->isDeletable()
+            ? '/1.0/forms/backlog/'.$shipment->backlog_id.'/forms'
+            : '/1.0/forms/'.$shipment->backlog_id.'/forms';
+
+        return $this->file($path, ['sending-date' => $date], 'application/pdf', 'pochta-'.$shipment->order_num.'.pdf');
+    }
+
+    /** @return array{body: string, content_type: string, filename: string} */
+    private function file(string $path, array $query, string $fallbackType, string $filename): array
+    {
+        $result = $this->delivery->client()->download($path, $query);
+        if (! $result['successful'] || $result['body'] === '') {
+            throw new PochtaShipmentException($result['status'] === 503 ? 'Почта России недоступна. Попробуйте позже.' : 'Почта России не вернула документ (код '.$result['status'].').', $result['status'] >= 500 ? 502 : 422);
+        }
+
+        return [
+            'body' => $result['body'],
+            'content_type' => $result['content_type'] && ! str_contains($result['content_type'], 'json') ? $result['content_type'] : $fallbackType,
+            'filename' => preg_replace('/[^\w.\-]+/u', '_', $filename),
+        ];
+    }
+
+    // ------------------------------------------------------------------ синхронизация и отгрузка
+
+    /** Партии, в которых есть отправления, не принятые в отделении. */
+    public function openBatches()
+    {
+        return PochtaBatch::query()->whereHas('shipments', fn ($query) => $query->where('state', PochtaShipment::IN_BATCH))->get();
+    }
+
+    /**
+     * Обновляет статус партии. Когда партию приняли в отделении (ACCEPTED/SENT), каждому её заказу присваивается трек
+     * и статус «Отгружен».
+     */
+    public function syncBatch(PochtaBatch $batch): PochtaBatch
+    {
+        $result = $this->delivery->client()->request('GET', '/1.0/batch/'.rawurlencode($batch->name));
+        if (! $result['successful']) {
+            $batch->update(['last_error' => $result['status'] === 404 ? 'Партия не найдена в Почте России.' : $this->failureText($result, 'Не удалось получить партию.')]);
+
+            return $batch->refresh();
+        }
+
+        $data = (array) $result['data'];
+        $batch->update(array_filter([
+            'status' => $data['batch-status'] ?? null,
+            'shipments_count' => isset($data['shipment-count']) ? (int) $data['shipment-count'] : null,
+            'mail_type' => $data['mail-type'] ?? null,
+            'mail_category' => $data['mail-category'] ?? null,
+        ], fn ($value) => $value !== null) + ['synced_at' => now(), 'last_error' => null]);
+
+        foreach ($batch->shipments()->where('state', PochtaShipment::IN_BATCH)->get() as $shipment) {
+            if (! filled($shipment->barcode) && ($info = $this->shipmentInfo((int) $shipment->backlog_id)) && filled($info['barcode'] ?? null)) {
+                $shipment->update(['barcode' => (string) $info['barcode'], 'last_error' => null]);
+            }
+            if ($batch->isHandedOver() && filled($shipment->barcode)) {
+                $this->markShipped($shipment);
+            }
+        }
+
+        return $batch->refresh();
+    }
+
+    /** @return int сколько партий обновлено */
+    public function syncOpenBatches(): int
+    {
+        $count = 0;
+        foreach ($this->openBatches() as $batch) {
+            try {
+                $this->syncBatch($batch);
+                $count++;
+            } catch (Throwable $exception) {
+                Log::warning('Pochta: партия не обновлена', ['batch' => $batch->name, 'error' => $exception->getMessage()]);
+            }
+        }
+
+        return $count;
+    }
+
+    /**
+     * Партию приняли: трек в заказ и в МойСклад, заказ — «Отгружен». Трек пишется в «Трек-номер Почта России»
+     * без полной выгрузки заказа в МойСклад (она вернула бы туда статус сайта и затёрла статус склада): уходят только треки.
+     */
+    public function markShipped(PochtaShipment $shipment): void
+    {
+        $order = $shipment->order()->first();
+        if (! $order) {
+            return;
+        }
+
+        $pushTrack = false;
+        DB::transaction(function () use ($shipment, $order, &$pushTrack) {
+            $shipment->update(['state' => PochtaShipment::SHIPPED, 'shipped_at' => now()]);
+            $pushTrack = $this->attachTrack($order, $shipment);
+        });
+
+        if ($pushTrack && filled($order->moysklad_order_uuid)) {
+            PushOrderTracksToMoySkladJob::dispatch($order->id);
+        }
+
+        if (in_array($order->status, self::SHIPPABLE_ORDER_STATUSES, true)) {
+            app(OrderCreationService::class)->updateOrderStatus($order, OrderStatus::SHIPPED);
+        }
+    }
+
+    /** @return bool трек записан в заказ (его нужно передать в МойСклад) */
+    private function attachTrack(Order $order, PochtaShipment $shipment): bool
+    {
+        $meta = is_array($order->legacy_meta) ? $order->legacy_meta : [];
+        $current = trim((string) ($meta['russian_post_tracking_number'] ?? $meta['russian_post_track'] ?? ''));
+
+        if ($current === $shipment->barcode) {
+            return false;
+        }
+        if ($current !== '') {
+            // Менеджер вписал другой трек: не затираем, но говорим об этом.
+            $shipment->update(['last_error' => 'В заказе уже указан другой трек: '.$current.'. Трек Почты — '.$shipment->barcode.'.']);
+
+            return false;
+        }
+
+        $meta['russian_post_tracking_number'] = $shipment->barcode;
+        // Тихо: правка трека не должна запускать полную выгрузку заказа в МойСклад.
+        $order->forceFill(['legacy_meta' => $meta])->saveQuietly();
+
+        return true;
+    }
+
+    // ------------------------------------------------------------------ служебное
+
+    private function orderNum(Order $order): string
+    {
+        return (string) ($order->order_number ?: $order->id);
+    }
+
+    private function countryCodeByName(string $name): ?string
+    {
+        if ($name === '') {
+            return null;
+        }
+        if (preg_match('/^[A-Za-z]{2}$/', $name)) {
+            return strtoupper($name);
+        }
+
+        return Country::query()->where('name', $name)->value('code') ?: null;
+    }
+
+    /**
+     * Запрос к API, ответ которого должен быть успешным. Почта может ответить 200 и вернуть `errors`, поэтому
+     * успех определяет вызывающий по содержимому ответа.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws PochtaShipmentException связь, авторизация или отказ уровня HTTP
+     */
+    private function call(string $method, string $path, array $payload = [], array $query = []): array
+    {
+        $result = $this->delivery->client()->request($method, $path, $payload, $query);
+        if (! $result['successful']) {
+            throw new PochtaShipmentException($this->failureText($result, 'Почта России не выполнила запрос.'), $result['status'] >= 500 ? 502 : 422);
+        }
+
+        return (array) $result['data'];
+    }
+
+    /** @param array{status: int, data: mixed} $result */
+    private function failureText(array $result, string $fallback): string
+    {
+        $status = (int) $result['status'];
+        $data = (array) $result['data'];
+
+        if ($status === 503) {
+            return 'Почта России недоступна или интеграция не настроена. Попробуйте позже.';
+        }
+        if (in_array($status, [401, 403], true)) {
+            return 'Почта России не приняла доступ интеграции (токен или логин). Проверьте настройки.';
+        }
+
+        $messages = $this->errorTexts($data);
+        $own = $data['desc'] ?? $data['message'] ?? $data['error-description'] ?? null;
+
+        return $messages ? implode(' ', $messages) : ($own ? $fallback.' '.$own : $fallback);
+    }
+
+    /** @param array<string, mixed> $data */
+    private function failWithErrors(array $data, string $fallback): never
+    {
+        $messages = $this->errorTexts($data);
+
+        throw new PochtaShipmentException($messages ? implode(' ', $messages) : $fallback, 422, $messages);
+    }
+
+    /** Ответ с одним кодом ошибки (смена даты, электронная Ф103): `error-code` не пустой и не «UNDEFINED». */
+    private function failIfErrorCode(array $data, string $fallback): void
+    {
+        $code = $data['error-code'] ?? null;
+        if (filled($code) && $code !== 'UNDEFINED') {
+            throw new PochtaShipmentException($this->codeText((string) $code, null, $data['error-details'] ?? null) ?: $fallback);
+        }
+    }
+
+    /**
+     * Тексты ошибок из ответа API. Форматы разных методов: `errors[].error-codes[]{code,description,details}`
+     * (создание заказа) и `errors[]{error-code,error-description,error-details}` (партии, удаление).
+     *
+     * @param  array<string, mixed>  $data
+     * @param  ?int  $position  только ошибки заказа с этим индексом в отправленном списке
+     * @return array<int, string>
+     */
+    private function errorTexts(array $data, ?int $position = null): array
+    {
+        $texts = [];
+        foreach ((array) ($data['errors'] ?? []) as $error) {
+            if (! is_array($error) || ($position !== null && (int) ($error['position'] ?? -1) !== $position)) {
+                continue;
+            }
+            foreach ((array) ($error['error-codes'] ?? []) as $code) {
+                $texts[] = $this->codeText((string) ($code['code'] ?? ''), $code['description'] ?? null, $code['details'] ?? null);
+            }
+            if (isset($error['error-code'])) {
+                $texts[] = $this->codeText((string) $error['error-code'], $error['error-description'] ?? null, $error['error-details'] ?? null);
+            }
+        }
+
+        return array_values(array_unique(array_filter($texts)));
+    }
+
+    private function codeText(string $code, ?string $description, ?string $details): string
+    {
+        $text = trim((string) (config('pochta_errors.'.$code) ?: $description ?: $code));
+        $details = trim((string) $details);
+
+        return $details !== '' && $details !== $text ? $text.' ('.$details.')' : $text;
+    }
+}

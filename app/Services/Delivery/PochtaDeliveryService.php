@@ -80,6 +80,18 @@ class PochtaDeliveryService extends DeliveryService
         return $this->client->configured();
     }
 
+    /** Клиент API — им же пользуются отправления, партии и документы (PochtaShipmentService). */
+    public function client(): PochtaClient
+    {
+        return $this->client;
+    }
+
+    /** Настройка интеграции (config/services.php → pochta с поправками из админки). */
+    public function setting(string $key, mixed $default = null): mixed
+    {
+        return data_get($this->settings, $key, $default);
+    }
+
     public function supports(string $methodCode): bool
     {
         return isset($this->settings['methods'][$methodCode]);
@@ -316,6 +328,49 @@ class PochtaDeliveryService extends DeliveryService
     }
 
     /**
+     * Адрес, разобранный Почтой на части (регион, город, улица, дом…). Нужен при оформлении отправления:
+     * тарифу хватает индекса, а отправлению нужны все части. `ok` — Почта уверенно распознала адрес и нашла индекс.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws InvalidArgumentException адрес пустой
+     * @throws RuntimeException API Почты недоступен
+     */
+    public function parseAddress(string $city, string $address): array
+    {
+        $original = trim($city.', '.$address, ' ,');
+        if ($original === '') {
+            throw new InvalidArgumentException('Укажите населённый пункт и адрес.');
+        }
+
+        $key = 'pochta:address:'.md5(mb_strtolower($original));
+        if (($cached = Cache::get($key)) !== null) {
+            return $cached;
+        }
+
+        $result = $this->client->request('POST', '/1.0/clean/address', [['id' => 'a1', 'original-address' => $original]]);
+        if (! $result['successful']) {
+            throw new RuntimeException('Не удалось проверить адрес в Почте России.');
+        }
+
+        $first = (array) ($result['data'][0] ?? []);
+        $parts = [];
+        foreach (['index', 'region', 'place', 'street', 'house', 'room', 'building', 'corpus', 'letter', 'slash', 'location', 'area', 'hotel'] as $part) {
+            $parts[$part] = isset($first[$part]) && $first[$part] !== '' ? (string) $first[$part] : null;
+        }
+
+        $parsed = $parts + [
+            'address_type' => $first['address-type'] ?? null,
+            'quality' => $first['quality-code'] ?? null,
+            'validation' => $first['validation-code'] ?? null,
+            'ok' => filled($first['index'] ?? null) && in_array($first['quality-code'] ?? null, self::ADDRESS_QUALITY_OK, true),
+        ];
+        Cache::put($key, $parsed, now()->addHour());
+
+        return $parsed;
+    }
+
+    /**
      * Приводит данные доставки заказа к адресу, который менеджер исправил в админке.
      *
      * Если менеджер сам ввёл новый индекс, берём его. Иначе при смене города или адреса прежний
@@ -412,7 +467,7 @@ class PochtaDeliveryService extends DeliveryService
     }
 
     /** @return array{mass:int,dimension:array{length:int,width:int,height:int},declared:int} */
-    private function parcel(array $items): array
+    public function parcel(array $items): array
     {
         $fallback = $this->settings['default_package'] ?? [];
         $measurements = array_map(fn (array $item) => CdekParcel::measure($item, $fallback), array_values($items));

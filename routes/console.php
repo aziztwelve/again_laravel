@@ -84,3 +84,8 @@ Schedule::job(new PollYandexDeliveryStatusesJob())
 Schedule::job(new PollCdekDeliveryStatusesJob())
     ->everyTenMinutes()
     ->withoutOverlapping();
+
+// Принятые в отделении партии Почты России: трек в заказ и «Отгружен». Пока открытых партий нет, запросов к Почте нет.
+Schedule::command('pochta:sync-batches')
+    ->everyTenMinutes()
+    ->withoutOverlapping(15);

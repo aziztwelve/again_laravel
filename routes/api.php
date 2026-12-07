@@ -1024,6 +1024,11 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::post('/{order}/cdek-delivery/cancel', [OrderViewController::class, 'cancelCdekDelivery'])->name('cdek.cancel');
         Route::get('/{order}/cdek-delivery/waybill', [OrderViewController::class, 'cdekWaybill'])->name('cdek.waybill');
         Route::get('/{order}/cdek-delivery/barcode', [OrderViewController::class, 'cdekBarcode'])->name('cdek.barcode');
+        Route::get('/{order}/pochta/shipment', [\App\Http\Controllers\Api\Admin\PochtaShipmentController::class, 'show'])->name('pochta.show');
+        Route::post('/{order}/pochta/address-check', [\App\Http\Controllers\Api\Admin\PochtaShipmentController::class, 'checkAddress'])->name('pochta.address-check');
+        Route::post('/{order}/pochta/shipment', [\App\Http\Controllers\Api\Admin\PochtaShipmentController::class, 'store'])->name('pochta.store');
+        Route::delete('/{order}/pochta/shipment', [\App\Http\Controllers\Api\Admin\PochtaShipmentController::class, 'destroy'])->name('pochta.destroy');
+        Route::get('/{order}/pochta/forms', [\App\Http\Controllers\Api\Admin\PochtaShipmentController::class, 'forms'])->name('pochta.forms');
         Route::put('/{order}', [OrderController::class, 'update'])->name('update');
         Route::delete('/{order}', [OrderController::class, 'destroy'])->name('destroy');
 
@@ -1042,6 +1047,19 @@ Route::middleware(['auth:sanctum'])->group(function () {
         // DeliveryMethodController
         Route::get('/delivery-methods', [DeliveryMethodController::class, 'index']);
 
+    });
+
+    // Почта России: заказы к отправке, партии, документы (PochtaShipmentController).
+    Route::prefix('pochta')->name('pochta.')->group(function () {
+        $controller = \App\Http\Controllers\Api\Admin\PochtaShipmentController::class;
+        Route::get('/shipments', [$controller, 'index'])->name('shipments');
+        Route::get('/batches', [$controller, 'batches'])->name('batches');
+        Route::post('/batches', [$controller, 'createBatch'])->name('batches.create');
+        Route::post('/batches/{batch:name}/sending-date', [$controller, 'sendingDate'])->name('batches.sending-date');
+        Route::post('/batches/{batch:name}/refresh', [$controller, 'refresh'])->name('batches.refresh');
+        Route::post('/batches/{batch:name}/checkin', [$controller, 'checkin'])->name('batches.checkin');
+        Route::get('/batches/{batch:name}/f103', [$controller, 'f103'])->name('batches.f103');
+        Route::get('/batches/{batch:name}/package', [$controller, 'package'])->name('batches.package');
     });
 
     // Маршруты, доступные только администраторам
