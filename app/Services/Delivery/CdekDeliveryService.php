@@ -514,13 +514,20 @@ class CdekDeliveryService extends DeliveryService
      * в интерфейсе после нажатия кнопки не появлялось ничего.
      */
     /**
-     * Заказы, оформленные вручную в админке или импортированные, содержат ПВЗ, но не тариф.
-     * Для ПВЗ и постамата подставляем стандартный тариф «склад-склад» / «склад-постамат».
+     * Заказы, оформленные вручную в админке или импортированные, приходят без тарифа.
+     * Для ПВЗ и постамата подставляем стандартный тариф «склад-склад» / «склад-постамат»,
+     * для курьера считаем город и тариф по адресу заказа.
      */
     public function applyDefaultTariff(Order $order): void
     {
         $delivery = is_array($order->delivery_data) ? $order->delivery_data : [];
         if (($delivery['tariff_code'] ?? null) || ($delivery['provider'] ?? 'cdek') !== 'cdek') return;
+
+        if ($order->loadMissing('deliveryMethod')->deliveryMethod?->code === 'cdek_courier') {
+            $this->completeCourierFromOrder($order, $delivery);
+
+            return;
+        }
 
         $type = $delivery['delivery_type'] ?? null;
         if (! in_array($type, ['pickup', 'postamat'], true) || ! ($delivery['pvz']['code'] ?? $delivery['pvz_code'] ?? null)) return;
@@ -528,6 +535,102 @@ class CdekDeliveryService extends DeliveryService
         $delivery['tariff_code'] = $type === 'postamat' ? 368 : 136;
         $delivery['tariff_name'] ??= $type === 'postamat' ? 'Посылка склад-постамат' : 'Посылка склад-склад';
         $order->forceFill(['delivery_data' => $delivery])->save();
+    }
+
+    /**
+     * Позиции заказа для расчёта тарифа (в формате checkout). Подарки в расчёт не входят.
+     *
+     * @return array<int, array>
+     */
+    public function courierQuoteItems(Order $order): array
+    {
+        return $order->items()->with('product', 'variant')->get()
+            ->reject(fn ($item) => $item->is_gift)
+            ->map(fn ($item) => [
+                'model' => $item->variant ?? $item->product,
+                'name' => $item->product?->name ?? $item->legacy_name ?? 'Товар',
+                'final_price' => (float) $item->price,
+                'quantity' => (int) $item->quantity,
+            ])->values()->all();
+    }
+
+    /**
+     * Курьерский заказ без тарифа: считаем город и тариф по адресу в момент отправки, чтобы менеджеру
+     * не нужно было заново сохранять адрес (заказ 42461). Стоимость доставки заказа не меняется,
+     * в МойСклад ничего не уходит.
+     */
+    private function completeCourierFromOrder(Order $order, array $delivery): void
+    {
+        $address = $order->loadMissing('address')->address;
+        // Без города или улицы считать нечего: причину покажет courierTariffError, лишних запросов к СДЭК нет.
+        if (! $address || blank($address->city) || blank($address->address)) {
+            return;
+        }
+
+        $completed = $this->completeCourierFromAddress(
+            $delivery,
+            $address->only(['city', 'country', 'address']),
+            $this->courierQuoteItems($order),
+        );
+        if (filled($completed['tariff_code'] ?? null)) {
+            $order->forceFill(['delivery_data' => $completed])->save();
+        }
+    }
+
+    /** Почему у курьерского заказа нет тарифа — понятными словами и с подсказкой, что поправить. */
+    public function courierTariffError(Order $order): string
+    {
+        $address = $order->loadMissing('address')->address;
+        $city = trim((string) $address?->city);
+        $country = trim((string) $address?->country);
+        $countryName = preg_match('/^[A-Za-z]{2}$/', $country)
+            ? (\App\Models\Country::query()->where('code', strtoupper($country))->value('name') ?? $country)
+            : ($country ?: 'Россия');
+        $fix = ' Откройте заказ, «Доставка» → «Изменить», исправьте адрес и сохраните.';
+
+        if ($city === '') {
+            return 'Тариф СДЭК не посчитан: в адресе доставки не указан город.'.$fix;
+        }
+        if (trim((string) $address?->address) === '') {
+            return 'Тариф СДЭК не посчитан: в адресе доставки не указаны улица и дом.'.$fix;
+        }
+        if (! $this->resolveCityCode($city, $country)) {
+            return "СДЭК не нашёл город «{$city}» (страна: {$countryName}).".' Откройте заказ, «Доставка» → «Изменить», выберите город из подсказки при вводе и сохраните.';
+        }
+
+        return "СДЭК не вернул тариф для адреса в городе «{$city}». Проверьте адрес и повторите; если ошибка останется, проверьте тарифы в настройках СДЭК.";
+    }
+
+    /**
+     * Предупреждение менеджеру после создания или сохранения курьерского заказа: заявку СДЭК сейчас
+     * не создать или в ней остался прежний город. Раньше сохранение проходило «успешно», а причина
+     * всплывала только при отправке. null — всё в порядке.
+     *
+     * @param  array{country?: ?string, city?: ?string}|null  $addressBefore  адрес до сохранения (null — новый заказ)
+     */
+    public function courierWarning(Order $order, ?array $addressBefore = null): ?string
+    {
+        $order->loadMissing(['deliveryMethod', 'address', 'cdekOrder']);
+        $open = [\App\Enums\OrderStatus::NEW, \App\Enums\OrderStatus::APPROVED, \App\Enums\OrderStatus::PROCESSING];
+        if ($order->deliveryMethod?->code !== 'cdek_courier'
+            || ! in_array($order->status, $open, true)
+            || filled($order->cdekOrder?->cdek_uuid)) {
+            return null;
+        }
+
+        $delivery = is_array($order->delivery_data) ? $order->delivery_data : [];
+        if (blank($delivery['tariff_code'] ?? null) || ($delivery['provider'] ?? 'cdek') !== 'cdek') {
+            return $this->courierTariffError($order);
+        }
+
+        $address = $order->address;
+        if ($addressBefore !== null
+            && [$addressBefore['country'] ?? null, $addressBefore['city'] ?? null] !== [$address?->country, $address?->city]
+            && ! $this->resolveCityCode($address?->city, $address?->country)) {
+            return "СДЭК не нашёл город «{$address?->city}»: в данных доставки остался прежний город. Выберите город из подсказки при вводе и сохраните ещё раз.";
+        }
+
+        return null;
     }
 
     public function readinessError(Order $order): ?string
@@ -546,7 +649,9 @@ class CdekDeliveryService extends DeliveryService
             return 'В заказе не выбран пункт выдачи СДЭК. Откройте блок «Доставка», нажмите «Редактировать» → «Выбрать на карте», выберите пункт и сохраните.';
         }
         if (! ($delivery['tariff_code'] ?? null)) {
-            return 'В заказе нет данных доставки СДЭК: не выбран тариф. Выберите способ доставки СДЭК в заказе и повторите отправку.';
+            return $methodCode === 'cdek_courier'
+                ? $this->courierTariffError($order)
+                : 'В заказе нет данных доставки СДЭК: не выбран тариф. Выберите способ доставки СДЭК в заказе и повторите отправку.';
         }
 
         $address = $order->loadMissing('address')->address;

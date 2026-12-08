@@ -282,7 +282,15 @@ class OrderViewController extends Controller
 
         // Фиксируем постановку до dispatch: повторные клики или запросы не
         // создадут новую заявку, пока СДЭК обрабатывает первую.
-        $cdekOrder->update(['creation_state' => 'QUEUED', 'last_error' => null]);
+        // Тариф мог посчитаться только сейчас (курьер без тарифа, заказ 42461): запись заявки создана раньше
+        // с пустым тарифом и ценой, обновляем её из данных доставки заказа.
+        $delivery = is_array($order->delivery_data) ? $order->delivery_data : [];
+        $cdekOrder->update(array_filter([
+            'tariff_code' => $delivery['tariff_code'] ?? null,
+            'price' => $delivery['price'] ?? null,
+            'delivery_mode' => $delivery['delivery_mode'] ?? null,
+            'delivery_type' => $delivery['delivery_type'] ?? null,
+        ], fn ($value) => $value !== null) + ['creation_state' => 'QUEUED', 'last_error' => null]);
         CreateCdekOrderJob::dispatch($order->id);
 
         return $this->successResponse('Заявка СДЭК поставлена в очередь на создание.', ['cdek_order' => $cdekOrder->fresh()]);

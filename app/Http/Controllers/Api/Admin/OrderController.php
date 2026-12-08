@@ -369,6 +369,7 @@ class OrderController extends Controller
             return $this->successResponse(
                 'Заказ успешно создан',
                 [
+                    'warning' => $this->courierWarning($order),
                     'order' => $order,
                     'summary' => $this->orderCreationService->getOrderSummary($order),
                     'contains_gift_card_product' => $containsGiftCard,
@@ -475,6 +476,11 @@ class OrderController extends Controller
             return $this->errorResponse($problem, 422);
         }
 
+        // Адрес до правки — чтобы предупредить, если СДЭК не нашёл новый город.
+        $addressBefore = isset($data['delivery_address'])
+            ? ($order->address()->first()?->only(['country', 'city']) ?? [])
+            : null;
+
         DB::beginTransaction();
 
         try {
@@ -510,6 +516,7 @@ class OrderController extends Controller
             return $this->successResponse(
                 'Заказ успешно обновлён',
                 [
+                    'warning' => $addressBefore !== null ? $this->courierWarning($order->fresh(), $addressBefore) : null,
                     'order' => $order,
                     'summary' => $this->orderCreationService->getOrderSummary($order),
                 ]
@@ -1091,6 +1098,22 @@ class OrderController extends Controller
             'message' => $message,
             ...$data,
         ], $status);
+    }
+
+    /** Предупреждение о заявке СДЭК для курьерского заказа. Сам заказ из-за него не отклоняется. */
+    private function courierWarning(Order $order, ?array $addressBefore = null): ?string
+    {
+        try {
+            if ($order->loadMissing('deliveryMethod')->deliveryMethod?->code !== 'cdek_courier') {
+                return null;
+            }
+
+            return app(\App\Services\Delivery\CdekDeliveryService::class)->courierWarning($order, $addressBefore);
+        } catch (\Throwable $exception) {
+            Log::warning('CDEK: courier warning was not built', ['order_id' => $order->id, 'error' => $exception->getMessage()]);
+
+            return null;
+        }
     }
 
     /**

@@ -41,10 +41,21 @@ class CdekOrderReadinessTest extends TestCase
 
     public function test_legacy_order_without_delivery_data_reports_missing_tariff(): void
     {
-        $error = $this->service()->readinessError($this->order([]));
+        $error = $this->service()->readinessError($this->order(['pvz' => ['code' => 'MSK1']], 'cdek_pickup'));
 
         $this->assertNotNull($error);
         $this->assertStringContainsString('не выбран тариф', $error);
+    }
+
+    public function test_courier_order_without_tariff_names_what_is_missing_in_the_address(): void
+    {
+        // Заказ 42461: вместо «не выбран способ доставки» менеджер видит, чего не хватает в адресе.
+        $error = $this->service()->readinessError($this->order([]));
+
+        $this->assertSame(
+            'Тариф СДЭК не посчитан: в адресе доставки не указан город. Откройте заказ, «Доставка» → «Изменить», исправьте адрес и сохраните.',
+            $error,
+        );
     }
 
     public function test_courier_order_without_destination_city_is_not_ready(): void

@@ -428,19 +428,10 @@ class OrderUpdateService
         }
 
         try {
-            $items = $order->items()->with('product', 'variant')->get()
-                ->reject(fn ($item) => $item->is_gift)
-                ->map(fn ($item) => [
-                    'model' => $item->variant ?? $item->product,
-                    'name' => $item->product?->name ?? $item->legacy_name ?? 'Товар',
-                    'final_price' => (float) $item->price,
-                    'quantity' => (int) $item->quantity,
-                ])->values()->all();
-
             $current = is_array($order->delivery_data) ? $order->delivery_data : [];
+            $cdek = app(\App\Services\Delivery\CdekDeliveryService::class);
 
-            return app(\App\Services\Delivery\CdekDeliveryService::class)
-                ->completeCourierFromAddress($current, $address, $items);
+            return $cdek->completeCourierFromAddress($current, $address, $cdek->courierQuoteItems($order));
         } catch (\Throwable $exception) {
             Log::warning('OrderUpdate: CDEK courier data was not refreshed', [
                 'order_id' => $order->id,
