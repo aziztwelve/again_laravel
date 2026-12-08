@@ -466,6 +466,52 @@ class PochtaDeliveryService extends DeliveryService
         return (int) $code;
     }
 
+    /**
+     * Тариф одного вида отправления (список «Заказы» в админке): вес и ценность задал менеджер.
+     *
+     * @param  array{mass:int,dimension:array,declared:int}  $parcel  см. parcel(); declared в копейках
+     * @param  array{index?:string,country_code?:string}  $destination
+     * @return array<string, mixed>|null  null — Почта не знает такого тарифа для направления
+     *
+     * @throws InvalidArgumentException причина в данных (вид отправления, индекс, страна)
+     * @throws RuntimeException API Почты недоступен или не настроен
+     */
+    public function quoteProduct(string $methodCode, string $mailType, array $parcel, array $destination): ?array
+    {
+        $method = $this->settings['methods'][$methodCode] ?? null;
+        $product = collect($method['products'] ?? [])->firstWhere('mail_type', $mailType);
+        if (! $method || ! $product) {
+            throw new InvalidArgumentException('Вид отправления не подходит для способа доставки.');
+        }
+        if (! $this->enabled()) {
+            throw new RuntimeException('Интеграция Почты России не настроена.');
+        }
+        if (isset($product['max_mass']) && $parcel['mass'] > $product['max_mass']) {
+            throw new InvalidArgumentException(sprintf('Вес больше допустимого для «%s» (%d г).', $product['name'], $product['max_mass']));
+        }
+
+        $international = (bool) ($method['international'] ?? false);
+        if ($international) {
+            $target = ['mail-direct' => $this->countryCode(strtoupper(trim((string) ($destination['country_code'] ?? ''))))];
+        } else {
+            $index = preg_replace('/\D/', '', (string) ($destination['index'] ?? ''));
+            if (strlen($index) !== 6) {
+                throw new InvalidArgumentException('Для расчёта нужен шестизначный индекс получателя.');
+            }
+            $target = ['index-to' => $index];
+        }
+
+        $row = $this->tariff($product, $this->tariffPayload($product, $parcel, $target, $international));
+        if (isset($row['error'])) {
+            if ($row['error'] === 'unavailable') {
+                throw new RuntimeException('Почта России сейчас недоступна. Попробуйте позже.');
+            }
+            throw new InvalidArgumentException('Почта России не посчитала тариф для этого адреса.');
+        }
+
+        return $row;
+    }
+
     /** @return array{mass:int,dimension:array{length:int,width:int,height:int},declared:int} */
     public function parcel(array $items): array
     {

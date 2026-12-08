@@ -478,7 +478,7 @@ class PochtaShipmentTest extends TestCase
 
     // ------------------------------------------------------------------ удаление
 
-    public function test_shipment_is_deleted_from_pochta_and_locally_while_in_new(): void
+    public function test_shipment_is_deleted_from_pochta_and_kept_as_deleted_while_in_new(): void
     {
         Http::fake(['*/1.0/backlog' => Http::response(['result-ids' => [777]])]);
         $shipment = $this->created($this->order(), 777);
@@ -486,7 +486,33 @@ class PochtaShipmentTest extends TestCase
         $this->service()->delete($shipment);
 
         $this->assertSame([[777]], $this->sentBodies('DELETE', '/1.0/backlog'));
-        $this->assertNull(PochtaShipment::find($shipment->id));
+        $this->assertSame(PochtaShipment::DELETED, $shipment->refresh()->state);
+    }
+
+    public function test_deleted_shipment_goes_to_the_deleted_tab_and_the_order_can_be_sent_again(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $order = $this->order();
+        $shipment = $this->created($order, 790);
+        Http::fake(['*/1.0/backlog' => Http::response(['result-ids' => [790]])]);
+        $this->deleteJson("/api/orders/{$order->id}/pochta/shipment")->assertOk();
+
+        $deleted = collect($this->getJson('/api/pochta/shipments?tab=deleted')->assertOk()->json('rows'));
+        $this->assertSame((string) $order->order_number, (string) $deleted->firstWhere('order_id', $order->id)['order_number']);
+
+        // В «Заказах» заказ снова с черновиком, карточка заказа отправления не видит.
+        $pending = collect($this->getJson('/api/pochta/shipments?tab=pending')->assertOk()->json('rows'))->firstWhere('order_id', $order->id);
+        $this->assertNull($pending['shipment']);
+        $this->assertSame('ONLINE_COURIER', $pending['draft']['mail_type']);
+        $this->getJson("/api/orders/{$order->id}/pochta/shipment")->assertOk()->assertJsonPath('shipment', null);
+        $this->postJson('/api/pochta/batches', ['shipment_ids' => [$shipment->id], 'confirm' => true])->assertStatus(409);
+
+        // Повторное создание перезаписывает удалённую строку: одна строка на заказ.
+        $this->creatable(791);
+        $this->service()->create($order, $this->courierInput());
+        $this->assertSame(1, PochtaShipment::where('order_id', $order->id)->count());
+        $this->assertSame(['created', 791], [$shipment->refresh()->state, (int) $shipment->backlog_id]);
+        $this->assertNull(collect($this->getJson('/api/pochta/shipments?tab=deleted')->json('rows'))->firstWhere('order_id', $order->id));
     }
 
     public function test_shipment_in_a_batch_cannot_be_deleted_and_pochta_is_not_called(): void
@@ -514,7 +540,7 @@ class PochtaShipmentTest extends TestCase
         $kept = $this->created($this->order(), 782);
 
         $this->service()->delete($gone);
-        $this->assertNull(PochtaShipment::find($gone->id));
+        $this->assertSame(PochtaShipment::DELETED, $gone->refresh()->state);
 
         try {
             $this->service()->delete($kept);
@@ -931,6 +957,59 @@ class PochtaShipmentTest extends TestCase
         foreach ([$unpaid, $other, $inBatch, $old] as $excluded) {
             $this->assertFalse($ids->contains($excluded->id), 'Заказ №'.$excluded->order_number.' в «К отправке» не нужен.');
         }
+    }
+
+    public function test_pending_row_carries_the_editable_draft_items_and_payment(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $order = $this->order();
+        $inNew = $this->order();
+        $this->created($inNew, 962);
+
+        $rows = collect($this->getJson('/api/pochta/shipments?tab=pending&q='.$order->order_number)->assertOk()->json('rows'));
+
+        $this->assertSame([$order->id], $rows->pluck('order_id')->all(), 'Поиск по номеру заказа.');
+        $row = $rows->first();
+        $this->assertSame('Оплачено', $row['payment_label']);
+        $this->assertSame(3000.0, (float) $row['total']);
+        $this->assertEquals([['name' => 'Тестовый товар', 'quantity' => 2, 'price' => 1500.0, 'is_gift' => false]], $row['items']);
+        $this->assertSame('Иванов', $row['draft']['recipient']['surname']);
+        $this->assertSame('630099', $row['draft']['address']['index']);
+
+        $created = collect($this->getJson('/api/pochta/shipments?tab=pending&q='.$inNew->order_number)->json('rows'))->first();
+        $this->assertNull($created['draft']);
+        $this->assertSame('created', $created['shipment']['state']);
+    }
+
+    public function test_row_tariff_is_counted_from_the_edited_weight_and_index(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        Http::fake(['*/1.0/tariff' => Http::response(['total-rate' => 40000, 'total-vat' => 8000, 'delivery-time' => ['max-days' => 4, 'min-days' => 2]])]);
+        $order = $this->order();
+
+        $this->postJson("/api/orders/{$order->id}/pochta/tariff", ['mail_type' => 'ONLINE_COURIER', 'mass' => 900, 'declared_value' => 3000, 'index' => '630099'])
+            ->assertOk()
+            ->assertJsonPath('tariff.price', 480)
+            ->assertJsonPath('tariff.period', ['min' => 2, 'max' => 4]);
+
+        Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/1.0/tariff')
+            && $request['mass'] === 900 && $request['index-to'] === '630099');
+        $this->assertEmpty($this->sentBodies('PUT', '/2.0/user/backlog'));
+    }
+
+    public function test_row_tariff_rejects_a_bad_index_type_or_a_non_pochta_order(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $order = $this->order();
+
+        $this->postJson("/api/orders/{$order->id}/pochta/tariff", ['mail_type' => 'ONLINE_COURIER', 'mass' => 400, 'index' => '6300'])
+            ->assertStatus(422)->assertJsonPath('message', 'Для расчёта нужен шестизначный индекс получателя.');
+        $this->postJson("/api/orders/{$order->id}/pochta/tariff", ['mail_type' => 'EMS', 'mass' => 400, 'index' => '630099'])
+            ->assertStatus(422)->assertJsonPath('message', 'Вид отправления не подходит для способа доставки.');
+        $this->postJson("/api/orders/{$this->order('cdek_pickup')->id}/pochta/tariff", ['mail_type' => 'ONLINE_COURIER', 'mass' => 400, 'index' => '630099'])
+            ->assertStatus(422);
+
+        Http::assertNothingSent();
     }
 
     public function test_shipped_tab_and_batches_tab_list_batched_shipments(): void

@@ -44,6 +44,9 @@ class PochtaShipmentService
         'area' => 'area-to', 'hotel' => 'hotel-to',
     ];
 
+    /** Время последней неудачи запроса точки сдачи: минуту черновики идут без неё. */
+    private ?float $pointFailedAt = null;
+
     public function __construct(private PochtaDeliveryService $delivery)
     {
     }
@@ -176,10 +179,16 @@ class PochtaShipmentService
             'blocker' => $this->blocker($order),
         ];
 
-        try {
-            $data['shipping_point'] = $this->shippingPoint();
-        } catch (Throwable) {
+        // Список «Заказы» строит черновик на каждую строку: если Почта не ответила, не спрашиваем её 50 раз за запрос.
+        if ($this->pointFailedAt !== null && $this->pointFailedAt > microtime(true) - 60) {
             $data['shipping_point'] = null;
+        } else {
+            try {
+                $data['shipping_point'] = $this->shippingPoint();
+            } catch (Throwable) {
+                $this->pointFailedAt = microtime(true);
+                $data['shipping_point'] = null;
+            }
         }
 
         return $data;
@@ -217,6 +226,32 @@ class PochtaShipmentService
         $parcel = $this->delivery->parcel($this->parcelItems($order));
 
         return ['mass' => $parcel['mass'], 'declared' => $parcel['declared']];
+    }
+
+    /**
+     * Тариф и срок для строки списка «Заказы» с правками менеджера (вид отправления, вес, ценность, индекс).
+     * Ничего не создаёт; ответы Почты кэшируются так же, как при оформлении заказа на сайте.
+     *
+     * @param  array<string, mixed>  $input  mail_type, mass, declared_value (руб.), index, country_code
+     * @return array<string, mixed>|null  null — Почта не знает такого тарифа для направления
+     */
+    public function quote(Order $order, array $input): ?array
+    {
+        $order->loadMissing('deliveryMethod');
+        if (! $this->isPochtaOrder($order)) {
+            throw new \InvalidArgumentException('Для заказа не выбрана доставка Почтой России.');
+        }
+
+        $parcel = $this->delivery->parcel($this->parcelItems($order));
+        $parcel['mass'] = max(1, (int) ($input['mass'] ?? $parcel['mass']));
+        if (array_key_exists('declared_value', $input) && $input['declared_value'] !== null) {
+            $parcel['declared'] = (int) round((float) $input['declared_value'] * 100);
+        }
+
+        return $this->delivery->quoteProduct((string) $order->deliveryMethod->code, (string) ($input['mail_type'] ?? ''), $parcel, [
+            'index' => (string) ($input['index'] ?? ''),
+            'country_code' => (string) ($input['country_code'] ?? ''),
+        ]);
     }
 
     /** @return array<int, array<string, mixed>> */
@@ -259,7 +294,7 @@ class PochtaShipmentService
         }
 
         try {
-            if (PochtaShipment::query()->where('order_id', $order->id)->exists()) {
+            if (PochtaShipment::query()->active()->where('order_id', $order->id)->exists()) {
                 throw new PochtaShipmentException('Для заказа уже создано отправление в Почте России.', 409);
             }
 
@@ -314,7 +349,8 @@ class PochtaShipmentService
             $this->failWithErrors($data, 'Почта России не удалила отправление.');
         }
 
-        $shipment->delete();
+        // Запись остаётся во вкладке «Удалённые»; повторное создание по этому заказу её перезапишет.
+        $shipment->update(['state' => PochtaShipment::DELETED, 'last_error' => null]);
     }
 
     /** Отправление в «Новых» с таким номером заказа: прошлый запрос мог оборваться после ответа Почты. */
@@ -334,8 +370,8 @@ class PochtaShipmentService
     /** @param array<string, mixed> $remote  id и barcode отправления в Почте */
     private function store(Order $order, array $payload, array $remote, ?int $userId): PochtaShipment
     {
-        return PochtaShipment::query()->create([
-            'order_id' => $order->id,
+        // Одна запись на заказ: удалённое раньше отправление («Удалённые») перезаписывается новым.
+        return PochtaShipment::query()->updateOrCreate(['order_id' => $order->id], [
             'backlog_id' => (int) $remote['id'],
             'order_num' => $payload['order-num'],
             'barcode' => filled($remote['barcode'] ?? null) ? (string) $remote['barcode'] : null,
@@ -345,6 +381,9 @@ class PochtaShipmentService
             'mass' => (int) ($remote['mass'] ?? $payload['mass']),
             'declared_value' => (int) ($remote['insr-value'] ?? $payload['insr-value'] ?? 0),
             'request' => $payload,
+            'batch_name' => null,
+            'last_error' => null,
+            'shipped_at' => null,
             'created_by' => $userId,
         ]);
     }
@@ -563,6 +602,10 @@ class PochtaShipmentService
         $shipments = PochtaShipment::query()->whereIn('id', array_unique($shipmentIds))->orderBy('id')->get();
         if ($shipments->isEmpty() || $shipments->count() !== count(array_unique($shipmentIds))) {
             throw new PochtaShipmentException('Выберите отправления для партии: часть записей не найдена.');
+        }
+        $deleted = $shipments->where('state', PochtaShipment::DELETED);
+        if ($deleted->isNotEmpty()) {
+            throw new PochtaShipmentException('Эти отправления удалены из Почты: '.$deleted->pluck('order_num')->implode(', ').'. Создайте их заново.', 409);
         }
         $busy = $shipments->reject(fn (PochtaShipment $shipment) => $shipment->isDeletable() && $shipment->backlog_id);
         if ($busy->isNotEmpty()) {

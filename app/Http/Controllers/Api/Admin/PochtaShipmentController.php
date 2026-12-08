@@ -44,7 +44,7 @@ class PochtaShipmentController extends Controller
         }
 
         $isPochta = $this->service->isPochtaOrder($order);
-        $shipment = PochtaShipment::query()->where('order_id', $order->id)->first();
+        $shipment = PochtaShipment::query()->active()->where('order_id', $order->id)->first();
 
         return $this->ok('', [
             'is_pochta' => $isPochta,
@@ -118,7 +118,7 @@ class PochtaShipmentController extends Controller
             return $this->error('Доступ запрещён', 403);
         }
 
-        $shipment = PochtaShipment::query()->where('order_id', $order->id)->first();
+        $shipment = PochtaShipment::query()->active()->where('order_id', $order->id)->first();
         if (! $shipment) {
             return $this->error('Для заказа нет отправления в Почте.', 404);
         }
@@ -137,7 +137,7 @@ class PochtaShipmentController extends Controller
             return $this->error('Доступ запрещён', 403);
         }
 
-        $shipment = PochtaShipment::query()->where('order_id', $order->id)->first();
+        $shipment = PochtaShipment::query()->active()->where('order_id', $order->id)->first();
         if (! $shipment) {
             return $this->error('Для заказа нет отправления в Почте.', 404);
         }
@@ -147,24 +147,35 @@ class PochtaShipmentController extends Controller
 
     // ------------------------------------------------------------------ страница «Почта России»
 
-    /** Вкладки «К отправке» (pending) и «Отправлено» (shipped). */
+    /** Вкладки «Заказы» (pending), «Отправлено» (shipped) и «Удалённые» (deleted). */
     public function index(Request $request): JsonResponse
     {
         if (! $this->authorization->canUpdate($request->user())) {
             return $this->error('Доступ запрещён', 403);
         }
 
-        return $request->query('tab') === 'shipped' ? $this->shippedList() : $this->pendingList((int) $request->query('days', 60));
+        return match ($request->query('tab')) {
+            'shipped' => $this->shippedList(),
+            'deleted' => $this->deletedList(),
+            default => $this->pendingList((int) $request->query('days', 60), trim((string) $request->query('q', ''))),
+        };
     }
 
-    private function pendingList(int $days): JsonResponse
+    /**
+     * «Заказы» — как в модуле отправки InSales: строка на заказ с черновиком отправления (вид, вес, ценность,
+     * получатель, адрес), который менеджер правит прямо в таблице и создаёт кнопкой «Создать отправление».
+     */
+    private function pendingList(int $days, string $search = ''): JsonResponse
     {
         $days = max(1, min($days, 365));
         $codes = PochtaDeliveryService::METHOD_CODES;
-        $withShipment = PochtaShipment::query()->select('order_id');
+        $withShipment = PochtaShipment::query()->active()->select('order_id');
 
         $orders = Order::query()
             ->whereHas('deliveryMethod', fn ($query) => $query->whereIn('code', $codes))
+            ->when($search !== '', fn ($query) => $query->where(fn ($query) => $query
+                ->where('order_number', 'like', '%'.$search.'%')
+                ->orWhere('id', ctype_digit($search) ? (int) $search : 0)))
             ->where(function ($query) use ($days, $withShipment) {
                 // Отправление в «Новых» показываем всегда, остальные — оплаченные заказы, которые ещё не отправлены.
                 $query->whereIn('id', PochtaShipment::query()->where('state', PochtaShipment::CREATED)->select('order_id'))
@@ -174,15 +185,16 @@ class PochtaShipmentController extends Controller
                         ->where('created_at', '>=', now()->subDays($days))
                         ->whereNotIn('id', $withShipment));
             })
-            ->with(['deliveryMethod', 'address', 'items.product', 'items.variant'])
+            ->with(['deliveryMethod', 'address', 'items.product', 'items.variant', 'client.profile'])
             ->orderByDesc('id')
             ->paginate(50);
 
-        $shipments = PochtaShipment::query()->whereIn('order_id', $orders->pluck('id'))->get()->keyBy('order_id');
+        $shipments = PochtaShipment::query()->active()->whereIn('order_id', $orders->pluck('id'))->get()->keyBy('order_id');
 
         $rows = $orders->getCollection()->map(function (Order $order) use ($shipments) {
             $shipment = $shipments->get($order->id);
             $parcel = $shipment ? null : $this->service->estimate($order);
+            $paid = $order->isPaid();
 
             return [
                 'order_id' => $order->id,
@@ -198,10 +210,67 @@ class PochtaShipmentController extends Controller
                 'mass' => $shipment?->mass ?? $parcel['mass'],
                 'declared_value' => $shipment ? $shipment->declared_value / 100 : round($parcel['declared'] / 100, 2),
                 'shipment' => $shipment ? $this->shipmentRow($shipment) : null,
+                'phone' => $order->address?->recipient_phone,
+                'total' => (float) $order->total_amount,
+                'payment_label' => $paid ? 'Оплачено' : 'Не оплачено',
+                'items' => $order->items->map(fn ($item) => [
+                    'name' => $item->product?->name ?? $item->legacy_name ?? 'Товар',
+                    'quantity' => (int) $item->quantity,
+                    'price' => (float) $item->price,
+                    'is_gift' => (bool) $item->is_gift,
+                ])->values(),
+                // Черновик для правки в строке; у созданного отправления данные уже в Почте.
+                'draft' => $shipment ? null : $this->service->draft($order),
             ];
         })->values();
 
         return $this->ok('', ['rows' => $rows, 'meta' => $this->meta($orders)]);
+    }
+
+    /** «Удалённые»: отправления, удалённые из «Новых» кабинета Почты. Заказ можно отправить снова из «Заказов». */
+    private function deletedList(): JsonResponse
+    {
+        $shipments = PochtaShipment::query()
+            ->where('state', PochtaShipment::DELETED)
+            ->with('order.address')
+            ->orderByDesc('updated_at')
+            ->paginate(50);
+
+        $rows = $shipments->getCollection()->map(fn (PochtaShipment $shipment) => $this->shipmentRow($shipment) + [
+            'order_number' => $shipment->order?->order_number ?: $shipment->order_id,
+            'recipient' => trim(implode(' ', array_filter([$shipment->order?->address?->recipient_last_name, $shipment->order?->address?->recipient_first_name]))),
+            'country' => $shipment->order?->address?->country,
+            'city' => $shipment->order?->address?->city,
+            'deleted_at' => $shipment->updated_at?->toIso8601String(),
+        ])->values();
+
+        return $this->ok('', ['rows' => $rows, 'meta' => $this->meta($shipments)]);
+    }
+
+    /** «Тариф и срок» строки: считается по правкам менеджера, ничего не создаёт. */
+    public function tariff(Request $request, Order $order): JsonResponse
+    {
+        if (! $this->authorization->canView($request->user(), $order)) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        $input = $request->validate([
+            'mail_type' => 'required|string|max:50',
+            'mass' => 'required|integer|min:1|max:100000',
+            'declared_value' => 'nullable|numeric|min:0|max:100000000',
+            'index' => 'nullable|string|max:20',
+            'country_code' => 'nullable|string|max:2',
+        ]);
+
+        try {
+            $tariff = $this->service->quote($order, $input);
+        } catch (\InvalidArgumentException $exception) {
+            return $this->error($exception->getMessage(), 422);
+        } catch (\RuntimeException $exception) {
+            return $this->error($exception->getMessage(), 502);
+        }
+
+        return $this->ok('', ['tariff' => $tariff ? ['price' => $tariff['price'], 'period' => $tariff['period']] : null]);
     }
 
     private function shippedList(): JsonResponse
