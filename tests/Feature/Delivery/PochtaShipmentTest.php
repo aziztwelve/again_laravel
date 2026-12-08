@@ -962,6 +962,7 @@ class PochtaShipmentTest extends TestCase
     public function test_pending_row_carries_the_editable_draft_items_and_payment(): void
     {
         Sanctum::actingAs(User::factory()->create());
+        Http::fake($this->point());
         $order = $this->order();
         $inNew = $this->order();
         $this->created($inNew, 962);
@@ -972,6 +973,7 @@ class PochtaShipmentTest extends TestCase
         $row = $rows->first();
         $this->assertSame('Оплачено', $row['payment_label']);
         $this->assertSame(3000.0, (float) $row['total']);
+        $this->assertSame(300.0, (float) $row['delivery_cost']);
         $this->assertEquals([['name' => 'Тестовый товар', 'quantity' => 2, 'price' => 1500.0, 'is_gift' => false]], $row['items']);
         $this->assertSame('Иванов', $row['draft']['recipient']['surname']);
         $this->assertSame('630099', $row['draft']['address']['index']);
@@ -979,6 +981,8 @@ class PochtaShipmentTest extends TestCase
         $created = collect($this->getJson('/api/pochta/shipments?tab=pending&q='.$inNew->order_number)->json('rows'))->first();
         $this->assertNull($created['draft']);
         $this->assertSame('created', $created['shipment']['state']);
+        // Точка сдачи приходит со списком, даже когда на странице одни созданные отправления.
+        $this->getJson('/api/pochta/shipments?tab=pending&q='.$inNew->order_number)->assertJsonPath('shipping_point.index', '188513');
     }
 
     public function test_row_tariff_is_counted_from_the_edited_weight_and_index(): void

@@ -212,6 +212,8 @@ class PochtaShipmentController extends Controller
                 'shipment' => $shipment ? $this->shipmentRow($shipment) : null,
                 'phone' => $order->address?->recipient_phone,
                 'total' => (float) $order->total_amount,
+                // «Цена в корзине» — сколько клиент заплатил за доставку, рядом с тарифом Почты.
+                'delivery_cost' => (float) $order->delivery_cost,
                 'payment_label' => $paid ? 'Оплачено' : 'Не оплачено',
                 'items' => $order->items->map(fn ($item) => [
                     'name' => $item->product?->name ?? $item->legacy_name ?? 'Товар',
@@ -224,7 +226,14 @@ class PochtaShipmentController extends Controller
             ];
         })->values();
 
-        return $this->ok('', ['rows' => $rows, 'meta' => $this->meta($orders)]);
+        // Точка сдачи одна на кабинет: нужна и в строках уже созданных отправлений, у которых черновика нет.
+        try {
+            $point = $this->service->shippingPoint();
+        } catch (\Throwable) {
+            $point = null;
+        }
+
+        return $this->ok('', ['rows' => $rows, 'meta' => $this->meta($orders), 'shipping_point' => $point]);
     }
 
     /** «Удалённые»: отправления, удалённые из «Новых» кабинета Почты. Заказ можно отправить снова из «Заказов». */
