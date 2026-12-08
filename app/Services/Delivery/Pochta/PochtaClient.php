@@ -56,12 +56,12 @@ class PochtaClient
      * Файл от API (PDF формы, zip-архив документов). Обычный `request()` ждёт JSON, а здесь нужны сырые байты
      * и таймаут побольше: Почта собирает документы дольше, чем отвечает на расчёт тарифа.
      *
-     * @return array{successful: bool, status: int, body: string, content_type: ?string}
+     * @return array{successful: bool, status: int, body: string, content_type: ?string, error: array<string, mixed>}
      */
     public function download(string $path, array $query = []): array
     {
         if (! $this->configured()) {
-            return ['successful' => false, 'status' => 503, 'body' => '', 'content_type' => null];
+            return ['successful' => false, 'status' => 503, 'body' => '', 'content_type' => null, 'error' => []];
         }
 
         $url = rtrim((string) ($this->settings['base_url'] ?? 'https://otpravka-api.pochta.ru'), '/').'/'.ltrim($path, '/');
@@ -71,7 +71,7 @@ class PochtaClient
         } catch (ConnectionException) {
             Log::warning('Pochta API: нет соединения при выгрузке файла', ['path' => $path]);
 
-            return ['successful' => false, 'status' => 503, 'body' => '', 'content_type' => null];
+            return ['successful' => false, 'status' => 503, 'body' => '', 'content_type' => null, 'error' => []];
         }
 
         if (! $response->successful()) {
@@ -83,6 +83,8 @@ class PochtaClient
             'status' => $response->status(),
             'body' => $response->successful() ? $response->body() : '',
             'content_type' => $response->header('Content-Type') ?: null,
+            // Почта объясняет отказ в JSON: {"code", "sub-code", "desc"} — например, документы партии до электронной Ф103.
+            'error' => $response->successful() ? [] : (array) ($response->json() ?? []),
         ];
     }
 

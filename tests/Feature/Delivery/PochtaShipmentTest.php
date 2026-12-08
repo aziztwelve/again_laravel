@@ -1032,6 +1032,106 @@ class PochtaShipmentTest extends TestCase
         $this->assertSame('80000000009701', $batch['shipments'][0]['barcode']);
     }
 
+    // ------------------------------------------------------------------ найдено на живой проверке 8 декабря
+
+    public function test_documents_before_the_electronic_f103_explain_why(): void
+    {
+        Http::fake(['*/1.0/forms/9001/zip-all' => Http::response(['code' => '1013', 'desc' => 'Не выполнена операция "checkin".', 'sub-code' => 'EMPTY_LIST_NUMBER'], 400)]);
+
+        try {
+            $this->service()->batchPackage(PochtaBatch::create(['name' => '9001', 'status' => 'CREATED']));
+            $this->fail();
+        } catch (PochtaShipmentException $exception) {
+            $this->assertStringStartsWith('Ф103 и документы партии Почта выдаёт только после электронной Ф103.', $exception->getMessage());
+        }
+    }
+
+    public function test_electronic_f103_refused_without_online_balance_says_what_to_do(): void
+    {
+        Http::fake(['*/1.0/batch/9001/checkin*' => Http::response(['error-code' => 'OFFLINE_BALANCE_FORBIDDEN', 'f103-sent' => false])]);
+        $batch = PochtaBatch::create(['name' => '9001', 'status' => 'CREATED']);
+
+        try {
+            $this->service()->checkin($batch);
+            $this->fail();
+        } catch (PochtaShipmentException $exception) {
+            $this->assertStringContainsString('только с оплатой с онлайн-баланса', $exception->getMessage());
+        }
+        $this->assertNull($batch->refresh()->f103_sent_at);
+        Http::assertSent(fn (Request $request) => ! str_contains($request->url(), 'nline') && ! str_contains($request->body(), 'nline'));
+    }
+
+    public function test_batch_is_returned_to_new_and_the_empty_batch_is_removed(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $first = $this->created($this->order(), 2001);
+        $second = $this->created($this->order(), 2002);
+        foreach ([$first, $second] as $shipment) {
+            $shipment->update(['state' => 'in_batch', 'batch_name' => '1014', 'barcode' => '8020712894'.$shipment->backlog_id]);
+        }
+        PochtaBatch::create(['name' => '1014', 'status' => 'CREATED', 'shipments_count' => 2]);
+        Http::fake([
+            '*/1.0/user/backlog' => Http::response(['result-ids' => [2001, 2002]]),
+            '*/1.0/batch/1014' => Http::response([], 404),
+        ]);
+
+        $batch = collect($this->getJson('/api/pochta/batches')->json('rows'))->firstWhere('name', '1014');
+        $this->assertTrue($batch['returnable']);
+        $this->postJson('/api/pochta/batches/1014/return', [])->assertStatus(422);
+        $this->postJson('/api/pochta/batches/1014/return', ['confirm' => true])
+            ->assertOk()
+            ->assertJsonPath('batch', null)
+            ->assertJsonPath('message', 'Вернули в «Новые»: 2. Пустую партию Почта удалила.');
+
+        $this->assertSame([['2001', '2002']], $this->sentBodies('POST', '/1.0/user/backlog'));
+        foreach ([$first, $second] as $shipment) {
+            $shipment->refresh();
+            // Снова в «Новых»: можно удалить или собрать в партию заново; ШПИ Почта оставляет.
+            $this->assertSame(['created', null, '8020712894'.$shipment->backlog_id], [$shipment->state, $shipment->batch_name, $shipment->barcode]);
+            $this->assertTrue($shipment->isDeletable());
+        }
+        $this->assertNull(PochtaBatch::where('name', '1014')->first());
+    }
+
+    public function test_partly_returned_batch_keeps_the_rest_with_the_reason(): void
+    {
+        $kept = $this->created($this->order(), 2011);
+        $back = $this->created($this->order(), 2012);
+        foreach ([$kept, $back] as $shipment) {
+            $shipment->update(['state' => 'in_batch', 'batch_name' => '1020']);
+        }
+        $batch = PochtaBatch::create(['name' => '1020', 'status' => 'CREATED', 'shipments_count' => 2]);
+        Http::fake([
+            '*/1.0/user/backlog' => Http::response(['result-ids' => [2012], 'errors' => [['error-code' => 'READONLY_STATE', 'position' => 0]]]),
+            '*/1.0/batch/1020' => Http::response(['batch-name' => '1020', 'batch-status' => 'CREATED', 'shipment-count' => 1]),
+            '*/1.0/shipment/2011' => Http::response(['id' => 2011, 'barcode' => '80207128942011', 'batch-name' => '1020']),
+        ]);
+
+        $result = $this->service()->returnToBacklog($batch);
+
+        $this->assertSame(1, $result['returned']);
+        $this->assertSame(1, $result['batch']->shipments_count);
+        $this->assertSame(['in_batch', 'Изменения в партии недопустимы'], [$kept->refresh()->state, $kept->last_error]);
+        $this->assertSame('created', $back->refresh()->state);
+    }
+
+    public function test_batch_already_being_accepted_is_not_returned_and_pochta_is_not_asked(): void
+    {
+        $shipment = $this->created($this->order(), 2021);
+        $shipment->update(['state' => 'in_batch', 'batch_name' => '1030']);
+        $batch = PochtaBatch::create(['name' => '1030', 'status' => 'FROZEN']);
+
+        try {
+            $this->service()->returnToBacklog($batch);
+            $this->fail();
+        } catch (PochtaShipmentException $exception) {
+            $this->assertSame(409, $exception->status);
+        }
+
+        Http::assertNothingSent();
+        $this->assertSame('in_batch', $shipment->refresh()->state);
+    }
+
     public function test_documents_endpoint_returns_the_pdf(): void
     {
         Sanctum::actingAs(User::factory()->create());

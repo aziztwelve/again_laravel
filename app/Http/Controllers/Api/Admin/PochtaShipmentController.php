@@ -376,6 +376,24 @@ class PochtaShipmentController extends Controller
         return $this->guard(fn () => $this->ok('Электронная Ф103 отправлена в отделение.', ['batch' => $this->batchRow($this->service->checkin($batch)->load('shipments.order'))]));
     }
 
+    /** «Вернуть в Новые»: заказы партии снова в «Новых» Почты, их можно удалить или собрать в партию заново. */
+    public function returnToBacklog(Request $request, PochtaBatch $batch): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+        $request->validate(['confirm' => 'accepted']);
+
+        return $this->guard(function () use ($batch) {
+            $result = $this->service->returnToBacklog($batch);
+
+            return $this->ok(
+                trim(sprintf('Вернули в «Новые»: %d. %s', $result['returned'], $result['batch'] ? '' : 'Пустую партию Почта удалила.')),
+                ['batch' => $result['batch'] ? $this->batchRow($result['batch']->load('shipments.order')) : null, 'errors' => $result['errors']],
+            );
+        });
+    }
+
     public function f103(Request $request, PochtaBatch $batch): Response|JsonResponse
     {
         if (! $this->authorization->canUpdate($request->user())) {
@@ -432,6 +450,7 @@ class PochtaShipmentController extends Controller
             'synced_at' => $batch->synced_at?->toIso8601String(),
             'last_error' => $batch->last_error,
             'handed_over' => $batch->isHandedOver(),
+            'returnable' => $batch->status === 'CREATED' && $batch->shipments->contains(fn (PochtaShipment $shipment) => $shipment->state === PochtaShipment::IN_BATCH),
             'shipments' => $batch->shipments->map(fn (PochtaShipment $shipment) => [
                 'order_id' => $shipment->order_id,
                 'order_number' => $shipment->order?->order_number ?: $shipment->order_id,

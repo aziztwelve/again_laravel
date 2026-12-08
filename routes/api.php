@@ -1059,6 +1059,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::post('/batches/{batch:name}/sending-date', [$controller, 'sendingDate'])->name('batches.sending-date');
         Route::post('/batches/{batch:name}/refresh', [$controller, 'refresh'])->name('batches.refresh');
         Route::post('/batches/{batch:name}/checkin', [$controller, 'checkin'])->name('batches.checkin');
+        Route::post('/batches/{batch:name}/return', [$controller, 'returnToBacklog'])->name('batches.return');
         Route::get('/batches/{batch:name}/f103', [$controller, 'f103'])->name('batches.f103');
         Route::get('/batches/{batch:name}/package', [$controller, 'package'])->name('batches.package');
     });

@@ -728,6 +728,65 @@ class PochtaShipmentService
         return $batch->refresh();
     }
 
+    /**
+     * «Вернуть в Новые»: Почта переносит заказы из партии обратно в «Новые» (POST /1.0/user/backlog), пока партия
+     * в статусе CREATED. ШПИ у заказа остаётся. Опустевшую партию Почта удаляет сама — тогда убираем и нашу запись.
+     *
+     * @return array{batch: ?PochtaBatch, returned: int, errors: array<int, string>}
+     *
+     * @throws PochtaShipmentException
+     */
+    public function returnToBacklog(PochtaBatch $batch): array
+    {
+        if ($batch->status !== 'CREATED') {
+            throw new PochtaShipmentException('Вернуть заказы можно только из партии, которую ещё не начали принимать в отделении.', 409);
+        }
+        $shipments = $batch->shipments()->where('state', PochtaShipment::IN_BATCH)->orderBy('id')->get();
+        if ($shipments->isEmpty()) {
+            throw new PochtaShipmentException('В партии нет заказов, которые можно вернуть.', 409);
+        }
+
+        $lock = Cache::lock('pochta:batch', 120);
+        if (! $lock->get()) {
+            throw new PochtaShipmentException('С партиями уже идёт работа. Подождите минуту.', 409);
+        }
+
+        try {
+            // В спецификации тело — массив строк.
+            $data = $this->call('POST', '/1.0/user/backlog', $shipments->map(fn (PochtaShipment $shipment) => (string) $shipment->backlog_id)->values()->all());
+            $returned = array_map('intval', (array) ($data['result-ids'] ?? []));
+            if (! $returned) {
+                $this->failWithErrors($data, 'Почта России не вернула заказы в «Новые».');
+            }
+
+            $refused = [];
+            foreach ($shipments->values() as $position => $shipment) {
+                if (in_array((int) $shipment->backlog_id, $returned, true)) {
+                    $shipment->update(['state' => PochtaShipment::CREATED, 'batch_name' => null, 'last_error' => null]);
+                } else {
+                    $refused[$shipment->id] = implode(' ', $this->errorTexts($data, $position)) ?: 'Почта не вернула этот заказ в «Новые».';
+                }
+            }
+
+            $exists = $this->delivery->client()->request('GET', '/1.0/batch/'.rawurlencode($batch->name));
+            if ($exists['status'] === 404 && ! $batch->shipments()->exists()) {
+                $batch->delete();
+                $batch = null;
+            } else {
+                $batch = $this->syncBatch($batch);
+            }
+            // Причину пишем после обновления партии: оно очищает старые ошибки заказов.
+            foreach ($refused as $id => $reason) {
+                PochtaShipment::query()->whereKey($id)->update(['last_error' => $reason]);
+            }
+            $batch?->load('shipments');
+
+            return ['batch' => $batch, 'returned' => count($returned), 'errors' => $this->errorTexts($data)];
+        } finally {
+            $lock->release();
+        }
+    }
+
     // ------------------------------------------------------------------ документы
 
     /** @return array{body: string, content_type: string, filename: string} */
@@ -762,7 +821,15 @@ class PochtaShipmentService
     {
         $result = $this->delivery->client()->download($path, $query);
         if (! $result['successful'] || $result['body'] === '') {
-            throw new PochtaShipmentException($result['status'] === 503 ? 'Почта России недоступна. Попробуйте позже.' : 'Почта России не вернула документ (код '.$result['status'].').', $result['status'] >= 500 ? 502 : 422);
+            $error = (array) ($result['error'] ?? []);
+            $code = (string) ($error['sub-code'] ?? $error['code'] ?? '');
+            $text = match (true) {
+                $result['status'] === 503 => 'Почта России недоступна. Попробуйте позже.',
+                $code !== '' && config('pochta_errors.'.$code) !== null => (string) config('pochta_errors.'.$code),
+                filled($error['desc'] ?? null) => 'Почта России не выдала документ: '.$error['desc'],
+                default => 'Почта России не вернула документ (код '.$result['status'].').',
+            };
+            throw new PochtaShipmentException($text, $result['status'] >= 500 ? 502 : 422);
         }
 
         return [
