@@ -247,7 +247,8 @@ class PochtaShipmentTest extends TestCase
         $this->assertSame('WITH_DECLARED_VALUE', $payload['mail-category']);
         $this->assertSame(300000, $payload['insr-value']);
         $this->assertSame(400, $payload['mass']);
-        $this->assertTrue($payload['courier']);
+        // «Курьер онлайн» с отметкой «Курьер» Почта отклоняет (проверено вживую).
+        $this->assertArrayNotHasKey('courier', $payload);
         $this->assertSame('DEFAULT', $payload['address-type-to']);
         $this->assertSame(630099, $payload['index-to']);
         $this->assertSame(643, $payload['mail-direct']);
@@ -1008,7 +1009,7 @@ class PochtaShipmentTest extends TestCase
 
         $this->postJson("/api/orders/{$order->id}/pochta/tariff", ['mail_type' => 'ONLINE_COURIER', 'mass' => 400, 'index' => '6300'])
             ->assertStatus(422)->assertJsonPath('message', 'Для расчёта нужен шестизначный индекс получателя.');
-        $this->postJson("/api/orders/{$order->id}/pochta/tariff", ['mail_type' => 'EMS', 'mass' => 400, 'index' => '630099'])
+        $this->postJson("/api/orders/{$order->id}/pochta/tariff", ['mail_type' => 'SMALL_PACKET', 'mass' => 400, 'index' => '630099'])
             ->assertStatus(422)->assertJsonPath('message', 'Вид отправления не подходит для способа доставки.');
         $this->postJson("/api/orders/{$this->order('cdek_pickup')->id}/pochta/tariff", ['mail_type' => 'ONLINE_COURIER', 'mass' => 400, 'index' => '630099'])
             ->assertStatus(422);
@@ -1130,6 +1131,95 @@ class PochtaShipmentTest extends TestCase
 
         Http::assertNothingSent();
         $this->assertSame('in_batch', $shipment->refresh()->state);
+    }
+
+    // ------------------------------------------------------------------ виды, отметки, «убрать из списка»
+
+    public function test_manager_gets_parcel_and_ems_while_checkout_keeps_the_online_types(): void
+    {
+        Http::fake($this->point() + ['*/1.0/tariff' => Http::response(['total-rate' => 40000, 'total-vat' => 0, 'delivery-time' => ['max-days' => 4]]), '*/1.0/clean/address' => Http::response([['index' => '630099', 'quality-code' => 'GOOD', 'validation-code' => 'VALIDATED']])]);
+
+        foreach (['russian_post_office' => 'ONLINE_PARCEL', 'russian_post_courier' => 'ONLINE_COURIER'] as $code => $online) {
+            $draft = $this->service()->draft($this->order($code));
+            $this->assertSame([$online, 'POSTAL_PARCEL', 'EMS'], array_column($draft['products'], 'mail_type'));
+            $this->assertSame($online, $draft['mail_type'], 'По умолчанию остаётся вид, выбранный покупателем.');
+
+            $checkout = app(PochtaDeliveryService::class)->calculateTariffs($code, ['index' => '630099', 'city' => 'Новосибирск', 'address' => 'Ленина, 1'], [['weight' => 80, 'quantity' => 1, 'price' => 1500]]);
+            $this->assertSame([$online], array_column($checkout, 'tariff_code'), 'На сайте покупателю новые виды не показываются.');
+        }
+    }
+
+    public function test_chosen_type_and_options_go_to_pochta(): void
+    {
+        $this->creatable();
+
+        $this->service()->create($this->order(), $this->courierInput(['mail_type' => 'POSTAL_PARCEL', 'options' => ['sms', 'fragile', 'completeness', 'no_return', 'easy_return']]));
+
+        $payload = $this->sentBodies('PUT', '/2.0/user/backlog')[0][0];
+        $this->assertSame(['POSTAL_PARCEL', 'WITH_DECLARED_VALUE'], [$payload['mail-type'], $payload['mail-category']]);
+        $this->assertSame([1, true, true, true, true], [$payload['sms-notice-recipient'], $payload['fragile'], $payload['completeness-checking'], $payload['no-return'], $payload['easy-return']]);
+        foreach (['payment', 'compulsory-payment', 'payment-method'] as $money) {
+            $this->assertArrayNotHasKey($money, $payload);
+        }
+    }
+
+    public function test_option_not_supported_by_the_type_is_refused_before_pochta_is_asked(): void
+    {
+        $this->creatable();
+
+        try {
+            $this->service()->create($this->order(), $this->courierInput(['options' => ['fragile']]));
+            $this->fail();
+        } catch (PochtaShipmentException $exception) {
+            $this->assertStringContainsString('отметки подходят для «Курьер онлайн»', $exception->getMessage());
+        }
+        $this->assertEmpty($this->sentBodies('PUT', '/2.0/user/backlog'));
+    }
+
+    public function test_row_tariff_includes_the_options(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        Http::fake(['*/1.0/tariff' => Http::response(['total-rate' => 40000, 'total-vat' => 0])]);
+        $order = $this->order();
+
+        $this->postJson("/api/orders/{$order->id}/pochta/tariff", ['mail_type' => 'POSTAL_PARCEL', 'mass' => 400, 'index' => '630099', 'options' => ['sms', 'fragile']])->assertOk();
+
+        Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/1.0/tariff')
+            && $request['mail-type'] === 'POSTAL_PARCEL' && $request['sms-notice-recipient'] === 1 && $request['fragile'] === true);
+        $this->postJson("/api/orders/{$order->id}/pochta/tariff", ['mail_type' => 'EMS', 'mass' => 400, 'index' => '630099', 'options' => ['cod']])->assertStatus(422);
+    }
+
+    public function test_hidden_order_leaves_the_list_and_can_be_restored(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        Http::fake($this->point());
+        $order = $this->order();
+        $inNew = $this->order();
+        $this->created($inNew, 3001);
+        $ids = fn () => collect($this->getJson('/api/pochta/shipments?tab=pending')->assertOk()->json('rows'))->pluck('order_id');
+
+        $this->postJson('/api/pochta/hidden', ['order_ids' => [$order->id, $inNew->id]])
+            ->assertOk()
+            ->assertJsonPath('hidden', [$order->id]);
+        $this->assertFalse($ids()->contains($order->id));
+        $this->assertTrue($ids()->contains($inNew->id), 'Заказ с отправлением в Почте убрать нельзя.');
+        $hidden = collect($this->getJson('/api/pochta/shipments?tab=deleted')->json('hidden'));
+        $this->assertSame([$order->id], $hidden->pluck('order_id')->intersect([$order->id, $inNew->id])->values()->all());
+        $this->assertSame('processing', $order->refresh()->status->value);
+
+        $this->deleteJson("/api/pochta/hidden/{$order->id}")->assertOk();
+        $this->assertTrue($ids()->contains($order->id));
+    }
+
+    public function test_creating_a_shipment_for_a_hidden_order_shows_it_again(): void
+    {
+        $this->creatable();
+        $order = $this->order();
+        \App\Models\PochtaHiddenOrder::create(['order_id' => $order->id]);
+
+        $this->service()->create($order, $this->courierInput());
+
+        $this->assertFalse(\App\Models\PochtaHiddenOrder::where('order_id', $order->id)->exists());
     }
 
     public function test_documents_endpoint_returns_the_pdf(): void

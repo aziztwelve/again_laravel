@@ -132,18 +132,29 @@ return [
         'public' => (bool) env('POCHTA_PUBLIC', false),
         'testers' => array_values(array_filter(array_map('trim', explode(',', (string) env('POCHTA_TESTER_EMAILS', ''))))),
         'methods' => [
+            // `products` — то, что видит покупатель на сайте. `admin_products` — виды, которые менеджер может выбрать
+            // только в модуле отправки. `options` — отметки, которые Почта принимает для вида (проверено 8 декабря 2026:
+            // уведомления о вручении не принимаются ни к одному, «Осторожно» — только к обычной «Посылке»).
             'russian_post_office' => [
                 'delivery_type' => 'office',
                 'international' => false,
                 'products' => [
-                    ['mail_type' => 'ONLINE_PARCEL', 'name' => 'Посылка онлайн', 'declared' => true],
+                    ['mail_type' => 'ONLINE_PARCEL', 'name' => 'Посылка онлайн', 'declared' => true, 'options' => ['sms', 'completeness', 'no_return', 'easy_return']],
+                ],
+                'admin_products' => [
+                    ['mail_type' => 'POSTAL_PARCEL', 'name' => 'Посылка', 'declared' => true, 'options' => ['sms', 'fragile', 'completeness', 'no_return', 'easy_return']],
+                    ['mail_type' => 'EMS', 'name' => 'EMS', 'declared' => true, 'options' => ['sms', 'no_return', 'easy_return']],
                 ],
             ],
             'russian_post_courier' => [
                 'delivery_type' => 'courier',
                 'international' => false,
                 'products' => [
-                    ['mail_type' => 'ONLINE_COURIER', 'name' => 'Курьер онлайн', 'declared' => true, 'courier' => true],
+                    ['mail_type' => 'ONLINE_COURIER', 'name' => 'Курьер онлайн', 'declared' => true, 'courier' => true, 'options' => ['sms', 'completeness', 'no_return']],
+                ],
+                'admin_products' => [
+                    ['mail_type' => 'POSTAL_PARCEL', 'name' => 'Посылка', 'declared' => true, 'options' => ['sms', 'fragile', 'completeness', 'no_return', 'easy_return']],
+                    ['mail_type' => 'EMS', 'name' => 'EMS', 'declared' => true, 'options' => ['sms', 'no_return', 'easy_return']],
                 ],
             ],
             'international_pickup' => [

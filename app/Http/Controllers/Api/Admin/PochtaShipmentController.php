@@ -7,6 +7,7 @@ use App\Enums\PaymentStatus;
 use App\Http\Controllers\Controller;
 use App\Models\Order;
 use App\Models\PochtaBatch;
+use App\Models\PochtaHiddenOrder;
 use App\Models\PochtaShipment;
 use App\Services\Delivery\Pochta\PochtaShipmentException;
 use App\Services\Delivery\Pochta\PochtaShipmentService;
@@ -83,6 +84,8 @@ class PochtaShipmentController extends Controller
             'mail_type' => 'required|string|max:50',
             'mass' => 'required|integer|min:1|max:100000',
             'declared_value' => 'nullable|numeric|min:0|max:100000000',
+            'options' => 'nullable|array|max:10',
+            'options.*' => 'string|in:'.implode(',', array_keys(PochtaDeliveryService::OPTION_FIELDS)),
             'recipient' => 'required|array',
             'recipient.*' => 'nullable|string|max:150',
             'address' => 'required|array',
@@ -170,20 +173,22 @@ class PochtaShipmentController extends Controller
         $days = max(1, min($days, 365));
         $codes = PochtaDeliveryService::METHOD_CODES;
         $withShipment = PochtaShipment::query()->active()->select('order_id');
+        $hidden = PochtaHiddenOrder::query()->select('order_id');
 
         $orders = Order::query()
             ->whereHas('deliveryMethod', fn ($query) => $query->whereIn('code', $codes))
             ->when($search !== '', fn ($query) => $query->where(fn ($query) => $query
                 ->where('order_number', 'like', '%'.$search.'%')
                 ->orWhere('id', ctype_digit($search) ? (int) $search : 0)))
-            ->where(function ($query) use ($days, $withShipment) {
+            ->where(function ($query) use ($days, $withShipment, $hidden) {
                 // Отправление в «Новых» показываем всегда, остальные — оплаченные заказы, которые ещё не отправлены.
                 $query->whereIn('id', PochtaShipment::query()->where('state', PochtaShipment::CREATED)->select('order_id'))
                     ->orWhere(fn ($query) => $query
                         ->where('payment_status', PaymentStatus::PAID->value)
                         ->whereNotIn('status', array_map(fn (OrderStatus $status) => $status->value, self::SKIPPED_STATUSES))
                         ->where('created_at', '>=', now()->subDays($days))
-                        ->whereNotIn('id', $withShipment));
+                        ->whereNotIn('id', $withShipment)
+                        ->whereNotIn('id', $hidden));
             })
             ->with(['deliveryMethod', 'address', 'items.product', 'items.variant', 'client.profile'])
             ->orderByDesc('id')
@@ -236,7 +241,44 @@ class PochtaShipmentController extends Controller
         return $this->ok('', ['rows' => $rows, 'meta' => $this->meta($orders), 'shipping_point' => $point]);
     }
 
-    /** «Удалённые»: отправления, удалённые из «Новых» кабинета Почты. Заказ можно отправить снова из «Заказов». */
+    /** «Убрать из списка»: лишний заказ (отправлен вручную, не нужен) не мешает в «Заказах». Сам заказ не меняется. */
+    public function hide(Request $request): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+        $data = $request->validate(['order_ids' => 'required|array|min:1|max:200', 'order_ids.*' => 'integer']);
+
+        $withShipment = PochtaShipment::query()->active()->whereIn('order_id', $data['order_ids'])->pluck('order_id')->all();
+        $orders = Order::query()
+            ->whereIn('id', $data['order_ids'])
+            ->whereHas('deliveryMethod', fn ($query) => $query->whereIn('code', PochtaDeliveryService::METHOD_CODES))
+            ->pluck('id')
+            ->diff($withShipment);
+
+        foreach ($orders as $orderId) {
+            PochtaHiddenOrder::query()->firstOrCreate(['order_id' => $orderId], ['hidden_by' => $request->user()?->id]);
+        }
+
+        $skipped = count(array_unique($data['order_ids'])) - $orders->count();
+
+        return $this->ok(
+            sprintf('Убрано из списка: %d.', $orders->count()).($skipped ? sprintf(' Пропущено: %d (есть отправление в Почте или другой способ доставки).', $skipped) : ''),
+            ['hidden' => $orders->values()],
+        );
+    }
+
+    public function unhide(Request $request, Order $order): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+        PochtaHiddenOrder::query()->where('order_id', $order->id)->delete();
+
+        return $this->ok('Заказ возвращён в список.');
+    }
+
+    /** «Удалённые»: убранные из списка заказы и отправления, удалённые из «Новых» кабинета Почты. */
     private function deletedList(): JsonResponse
     {
         $shipments = PochtaShipment::query()
@@ -253,7 +295,18 @@ class PochtaShipmentController extends Controller
             'deleted_at' => $shipment->updated_at?->toIso8601String(),
         ])->values();
 
-        return $this->ok('', ['rows' => $rows, 'meta' => $this->meta($shipments)]);
+        $hidden = PochtaHiddenOrder::query()->with('order.address')->latest('id')->limit(200)->get()
+            ->map(fn (PochtaHiddenOrder $row) => [
+                'order_id' => $row->order_id,
+                'order_number' => $row->order?->order_number ?: $row->order_id,
+                'recipient' => trim(implode(' ', array_filter([$row->order?->address?->recipient_last_name, $row->order?->address?->recipient_first_name]))),
+                'country' => $row->order?->address?->country,
+                'city' => $row->order?->address?->city,
+                'status_label' => $row->order?->status?->label(),
+                'hidden_at' => $row->created_at?->toIso8601String(),
+            ])->values();
+
+        return $this->ok('', ['rows' => $rows, 'meta' => $this->meta($shipments), 'hidden' => $hidden]);
     }
 
     /** «Тариф и срок» строки: считается по правкам менеджера, ничего не создаёт. */
@@ -269,6 +322,8 @@ class PochtaShipmentController extends Controller
             'declared_value' => 'nullable|numeric|min:0|max:100000000',
             'index' => 'nullable|string|max:20',
             'country_code' => 'nullable|string|max:2',
+            'options' => 'nullable|array|max:10',
+            'options.*' => 'string|in:'.implode(',', array_keys(PochtaDeliveryService::OPTION_FIELDS)),
         ]);
 
         try {

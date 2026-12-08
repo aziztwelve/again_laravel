@@ -7,6 +7,7 @@ use App\Jobs\PushOrderTracksToMoySkladJob;
 use App\Models\Country;
 use App\Models\Order;
 use App\Models\PochtaBatch;
+use App\Models\PochtaHiddenOrder;
 use App\Models\PochtaShipment;
 use App\Services\Delivery\Cdek\CdekParcel;
 use App\Services\Delivery\PochtaDeliveryService;
@@ -128,7 +129,7 @@ class PochtaShipmentService
 
         $items = $this->parcelItems($order);
         $parcel = $this->delivery->parcel($items);
-        $products = array_values($method['products'] ?? []);
+        $products = $this->delivery->adminProducts($code);
         $allowed = array_values(array_filter($products, fn (array $product) => ! isset($product['max_mass']) || $parcel['mass'] <= $product['max_mass']));
         $chosen = collect($allowed)->firstWhere('mail_type', $delivery['tariff_code'] ?? null) ?? ($allowed[0] ?? $products[0] ?? null);
 
@@ -153,6 +154,7 @@ class PochtaShipmentService
                 'name' => $product['name'],
                 'max_mass' => $product['max_mass'] ?? null,
                 'declared' => (bool) ($product['declared'] ?? false),
+                'options' => array_values($product['options'] ?? []),
             ], $products),
             'mail_type' => $chosen['mail_type'] ?? null,
             'mass' => $parcel['mass'],
@@ -251,7 +253,7 @@ class PochtaShipmentService
         return $this->delivery->quoteProduct((string) $order->deliveryMethod->code, (string) ($input['mail_type'] ?? ''), $parcel, [
             'index' => (string) ($input['index'] ?? ''),
             'country_code' => (string) ($input['country_code'] ?? ''),
-        ]);
+        ], (array) ($input['options'] ?? []));
     }
 
     /** @return array<int, array<string, mixed>> */
@@ -371,6 +373,9 @@ class PochtaShipmentService
     private function store(Order $order, array $payload, array $remote, ?int $userId): PochtaShipment
     {
         // Одна запись на заказ: удалённое раньше отправление («Удалённые») перезаписывается новым.
+        // Заказ убирали из списка, а отправление всё же создали из карточки: он снова на виду.
+        PochtaHiddenOrder::query()->where('order_id', $order->id)->delete();
+
         return PochtaShipment::query()->updateOrCreate(['order_id' => $order->id], [
             'backlog_id' => (int) $remote['id'],
             'order_num' => $payload['order-num'],
@@ -409,9 +414,14 @@ class PochtaShipmentService
         $international = (bool) ($method['international'] ?? false);
         $problems = [];
 
-        $product = collect($method['products'] ?? [])->firstWhere('mail_type', (string) ($input['mail_type'] ?? ''));
+        $product = collect($this->delivery->adminProducts((string) $order->deliveryMethod->code))->firstWhere('mail_type', (string) ($input['mail_type'] ?? ''));
         if (! $product) {
             throw new PochtaShipmentException('Вид отправления не подходит для выбранного способа доставки.');
+        }
+
+        $options = array_values(array_unique((array) ($input['options'] ?? [])));
+        if (array_diff($options, $product['options'] ?? [])) {
+            $problems[] = sprintf('Не все выбранные отметки подходят для «%s». Откройте опции заказа и снимите лишние.', $product['name']);
         }
 
         $mass = (int) ($input['mass'] ?? 0);
@@ -468,9 +478,8 @@ class PochtaShipmentService
         if ($withDeclared && $declared > 0) {
             $payload['insr-value'] = $declared;
         }
-        if ($product['courier'] ?? false) {
-            $payload['courier'] = true;
-        }
+        // Отметку «Курьер» при создании не передаём: «Курьер онлайн» с ней Почта отклоняет (UNEXPECTED_COURIER_FLAG).
+        $payload = array_merge($payload, PochtaDeliveryService::optionFields($product, $options));
 
         if ($international) {
             $country = strtoupper($clean('country_code'));

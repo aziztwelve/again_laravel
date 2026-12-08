@@ -1060,6 +1060,8 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::post('/batches/{batch:name}/refresh', [$controller, 'refresh'])->name('batches.refresh');
         Route::post('/batches/{batch:name}/checkin', [$controller, 'checkin'])->name('batches.checkin');
         Route::post('/batches/{batch:name}/return', [$controller, 'returnToBacklog'])->name('batches.return');
+        Route::post('/hidden', [$controller, 'hide'])->name('hidden.store');
+        Route::delete('/hidden/{order}', [$controller, 'unhide'])->name('hidden.destroy');
         Route::get('/batches/{batch:name}/f103', [$controller, 'f103'])->name('batches.f103');
         Route::get('/batches/{batch:name}/package', [$controller, 'package'])->name('batches.package');
     });

@@ -92,6 +92,48 @@ class PochtaDeliveryService extends DeliveryService
         return data_get($this->settings, $key, $default);
     }
 
+    /** Отметки отправления: ключ в админке → поле API Почты. */
+    public const OPTION_FIELDS = [
+        'sms' => ['sms-notice-recipient', 1],
+        'fragile' => ['fragile', true],
+        'completeness' => ['completeness-checking', true],
+        'no_return' => ['no-return', true],
+        'easy_return' => ['easy-return', true],
+    ];
+
+    /**
+     * Виды отправлений, доступные менеджеру в модуле отправки: те, что видит покупатель, плюс только админские.
+     * Расчёт доставки на сайте берёт одни `products`.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function adminProducts(string $methodCode): array
+    {
+        $method = $this->settings['methods'][$methodCode] ?? [];
+
+        return array_values(array_merge($method['products'] ?? [], $method['admin_products'] ?? []));
+    }
+
+    /**
+     * Поля API для выбранных отметок; отметки, которые вид отправления не принимает, не передаются.
+     *
+     * @param  array<string, mixed>  $product
+     * @param  array<int, string>  $options
+     * @return array<string, mixed>
+     */
+    public static function optionFields(array $product, array $options): array
+    {
+        $fields = [];
+        foreach (array_intersect($options, $product['options'] ?? []) as $option) {
+            if (isset(self::OPTION_FIELDS[$option])) {
+                [$field, $value] = self::OPTION_FIELDS[$option];
+                $fields[$field] = $value;
+            }
+        }
+
+        return $fields;
+    }
+
     public function supports(string $methodCode): bool
     {
         return isset($this->settings['methods'][$methodCode]);
@@ -476,10 +518,10 @@ class PochtaDeliveryService extends DeliveryService
      * @throws InvalidArgumentException причина в данных (вид отправления, индекс, страна)
      * @throws RuntimeException API Почты недоступен или не настроен
      */
-    public function quoteProduct(string $methodCode, string $mailType, array $parcel, array $destination): ?array
+    public function quoteProduct(string $methodCode, string $mailType, array $parcel, array $destination, array $options = []): ?array
     {
         $method = $this->settings['methods'][$methodCode] ?? null;
-        $product = collect($method['products'] ?? [])->firstWhere('mail_type', $mailType);
+        $product = collect($this->adminProducts($methodCode))->firstWhere('mail_type', $mailType);
         if (! $method || ! $product) {
             throw new InvalidArgumentException('Вид отправления не подходит для способа доставки.');
         }
@@ -501,7 +543,8 @@ class PochtaDeliveryService extends DeliveryService
             $target = ['index-to' => $index];
         }
 
-        $row = $this->tariff($product, $this->tariffPayload($product, $parcel, $target, $international));
+        // Отметки меняют цену (СМС, «Осторожно», комплектность), поэтому уходят и в расчёт.
+        $row = $this->tariff($product, self::optionFields($product, $options) + $this->tariffPayload($product, $parcel, $target, $international));
         if (isset($row['error'])) {
             if ($row['error'] === 'unavailable') {
                 throw new RuntimeException('Почта России сейчас недоступна. Попробуйте позже.');
