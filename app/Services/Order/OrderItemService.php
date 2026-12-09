@@ -50,6 +50,11 @@ class OrderItemService
                 'price' => $item['price'],
             ], $items));
 
+            // Те же правила подарков, что у PUT (платная позиция и подарок одного товара не уживаются).
+            if ($problem = $this->updateService->shopGiftProblem($order, $merged)) {
+                return ['success' => false, 'errors' => [['message' => $problem, 'code' => 'GIFT_CONFLICT']]];
+            }
+
             if (! $this->updateService->update($order, ['items' => $merged])) {
                 return null;
             }

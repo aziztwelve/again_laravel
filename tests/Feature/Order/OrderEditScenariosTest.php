@@ -710,16 +710,75 @@ class OrderEditScenariosTest extends TestCase
         $this->assertSame(100.0, $this->stockOf($gift), 'остаток подарка акции не трогаем');
     }
 
-    public function test_gift_of_a_product_already_in_the_order_is_a_separate_row(): void
+    public function test_gift_of_the_same_product_as_a_paid_line_is_refused(): void
     {
+        Sanctum::actingAs(User::factory()->create());
         $product = $this->product(1000);
         $order = $this->save($this->order(), [['product_id' => $product->id, 'quantity' => 1, 'price' => 1000]]);
 
-        $order = $this->save($order, [...$this->rows($order), $this->giftRow($product)]);
+        $response = $this->putJson('/api/orders/'.$order->id, ['items' => [...$this->rows($order), $this->giftRow($product)]]);
 
-        $this->assertSame(2, $order->items->count());
-        $this->assertSame(1000.0, (float) $order->total_amount);
-        $this->assertSame(1, $order->items->where('is_gift', true)->count());
+        $response->assertStatus(422);
+        $this->assertStringContainsString('нельзя держать в заказе одновременно платной позицией и подарком', $response->json('message'));
+        $this->assertSame(1, $order->items()->count());
+        $this->assertSame(100.0, $this->stockOf($product), 'остаток не списан');
+    }
+
+    public function test_paid_line_of_a_product_that_is_already_a_gift_is_refused_too(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $paid = $this->product(1000);
+        $gift = $this->product(500);
+        $order = $this->save($this->order(), [['product_id' => $paid->id, 'quantity' => 1, 'price' => 1000], $this->giftRow($gift)]);
+
+        // Менеджер добавляет тот же товар платной позицией (кнопка «Позиция»).
+        $this->putJson('/api/orders/'.$order->id, ['items' => [...$this->rows($order), ['product_id' => $gift->id, 'quantity' => 1, 'price' => 500, 'is_gift' => false]]])
+            ->assertStatus(422);
+        $this->assertSame(2, $order->items()->count());
+    }
+
+    public function test_gift_of_another_variant_of_the_same_product_is_allowed(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $product = Product::create([
+            'name' => 'Variants test '.uniqid(), 'slug' => 'variants-test-'.uniqid(), 'price' => 1000,
+            'currency' => 'RUB', 'is_active' => true, 'has_variants' => true, 'stock_quantity' => 100,
+        ]);
+        $variant = fn (string $name) => \App\Models\ProductVariant::create([
+            'product_id' => $product->id, 'name' => $name, 'sku' => 'var-'.uniqid(), 'price' => 1000, 'stock_quantity' => 50, 'is_active' => true,
+        ]);
+        $m = $variant('M');
+        $l = $variant('L');
+        $order = $this->order();
+        $order->items()->create(['product_id' => $product->id, 'product_variant_id' => $m->id, 'quantity' => 1, 'price' => 1000, 'discount' => 0]);
+        $order->update(['total_amount' => 1000]);
+
+        $this->putJson('/api/orders/'.$order->id, ['items' => [
+            ...$this->rows($order),
+            ['product_id' => $product->id, 'product_variant_id' => $l->id, 'quantity' => 1, 'price' => 1000, 'is_gift' => true, 'gift_reason' => 'Другой размер'],
+        ]])->assertOk();
+        $this->assertSame(2, $order->items()->count());
+
+        // А тот же размер M подарком уже нельзя.
+        $this->putJson('/api/orders/'.$order->id, ['items' => [
+            ...array_map(fn ($row) => [...$row, 'product_variant_id' => $row['product_id'] === $product->id && ! $row['is_gift'] ? $m->id : $l->id], $this->rows($order->fresh())),
+            ['product_id' => $product->id, 'product_variant_id' => $m->id, 'quantity' => 1, 'price' => 1000, 'is_gift' => true, 'gift_reason' => 'Тот же размер'],
+        ]])->assertStatus(422);
+    }
+
+    public function test_old_pairs_do_not_block_unrelated_saves_and_promotion_gifts_are_not_checked(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $product = $this->product(1000);
+        $order = $this->order(['total_amount' => 1000]);
+        $order->items()->create(['product_id' => $product->id, 'quantity' => 1, 'price' => 1000, 'discount' => 0]);
+        $promotionId = \Illuminate\Support\Facades\DB::table('promotions')->insertGetId([
+            'name' => 'ES promo '.uniqid(), 'min_purchase_amount' => 0, 'is_active' => 1, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        // Подарок акции того же товара, что платная позиция: так бывает при оформлении на сайте.
+        $order->items()->create(['product_id' => $product->id, 'quantity' => 1, 'price' => 0, 'discount' => 0, 'is_gift' => true, 'promotion_id' => $promotionId]);
+
+        $this->putJson('/api/orders/'.$order->id, ['items' => $this->rows($order), 'notes' => 'правка комментария'])->assertOk();
     }
 
     public function test_shipped_order_refuses_a_gift_and_a_gift_flag_flip(): void

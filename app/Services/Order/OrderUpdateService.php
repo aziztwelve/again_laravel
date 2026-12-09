@@ -717,13 +717,18 @@ class OrderUpdateService
     /**
      * Что мешает сохранить подарки от магазина в этом списке позиций: нет причины или не хватает остатка.
      * Подарок от магазина — строка с is_gift и без акции. Проверяется до записи, чтобы менеджер получил
-     * понятный отказ (422), а не общую ошибку сохранения.
+     * понятный отказ (422), а не общую ошибку сохранения. Отдельно: один и тот же товар и вариант нельзя держать
+     * в заказе платной позицией и подарком (склейка в МойСклад даст среднюю цену вместо 0 ₽).
      */
     public function shopGiftProblem(Order $order, array $items): ?string
     {
         $previous = $order->items()->get();
         $consumed = [];
         $need = [];
+        // Один товар (вариант) платной позицией и подарком одновременно: МойСклад склеит их в одну строку
+        // со средней ценой, и в чеке не будет 0 ₽. Ключ как у склейки: товар и модификация.
+        $paid = [];
+        $gifts = [];
 
         foreach ($items as $item) {
             if (! is_array($item) || empty($item['product_id']) || (int) ($item['quantity'] ?? 0) < 1) {
@@ -740,6 +745,14 @@ class OrderUpdateService
 
             $wasGift = $existing && $existing->is_gift;
             $wantGift = array_key_exists('is_gift', $item) ? (bool) $item['is_gift'] : $wasGift;
+
+            $pairKey = (int) $item['product_id'].'|'.(int) $variantId;
+            // «Новая» строка: появилась или сменила вид (платная стала подаркам и наоборот). Старые пары из
+            // прежних заказов не мешают сохранению, пока их не трогают.
+            $isNew = ! $existing || (bool) $wasGift !== (bool) $wantGift;
+            $bucket = $wantGift ? 'gifts' : 'paid';
+            ${$bucket}[$pairKey] = (${$bucket}[$pairKey] ?? false) || $isNew;
+
             if (! $wantGift) {
                 continue;
             }
@@ -754,6 +767,15 @@ class OrderUpdateService
                 $key = (int) $item['product_id'].'|'.(int) $variantId;
                 $need[$key] = ($need[$key] ?? ['product' => (int) $item['product_id'], 'variant' => $variantId ? (int) $variantId : null, 'qty' => 0]);
                 $need[$key]['qty'] += $extra;
+            }
+        }
+
+        foreach ($gifts as $pairKey => $giftIsNew) {
+            if (isset($paid[$pairKey]) && ($giftIsNew || $paid[$pairKey])) {
+                [$productId, $variantId] = array_map('intval', explode('|', $pairKey));
+
+                return 'Товар «'.$this->itemTitle($productId, $variantId ?: null).'» нельзя держать в заказе одновременно платной позицией '
+                    .'и подарком: МойСклад склеит строки, и в чеке не будет 0 ₽. Выберите для подарка другой товар, размер или цвет.';
             }
         }
 
