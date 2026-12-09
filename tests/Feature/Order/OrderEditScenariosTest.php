@@ -872,4 +872,43 @@ class OrderEditScenariosTest extends TestCase
         // Открытый заказ по-прежнему пересчитывается по действующим правилам.
         $this->assertSame(500.0, (float) $open->fresh()->delivery_cost);
     }
+
+    // === Сценарий №4: замена товара ===
+
+    public function test_saving_an_empty_item_list_is_refused_instead_of_silently_ignored(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $product = $this->product(1000);
+        $order = $this->save($this->order(), [['product_id' => $product->id, 'quantity' => 1, 'price' => 1000]]);
+
+        $this->putJson('/api/orders/'.$order->id, ['items' => []])
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'В заказе должна остаться хотя бы одна позиция. Чтобы заменить товар, сначала добавьте новый, потом удалите старый.');
+
+        $this->assertSame(1, $order->items()->count());
+        // Сохранение без списка позиций (комментарий, статус) по-прежнему проходит.
+        $this->putJson('/api/orders/'.$order->id, ['notes' => 'комментарий'])->assertOk();
+    }
+
+    public function test_swap_for_a_dearer_item_shows_the_debt_and_for_a_cheaper_one_the_refund(): void
+    {
+        $old = $this->product(1000);
+        $dearer = $this->product(1300);
+        $cheaper = $this->product(700);
+
+        foreach ([[$dearer, 'to_pay', 300.0], [$cheaper, 'to_refund', -300.0]] as [$new, $state, $balance]) {
+            $order = $this->order(['payment_status' => PaymentStatus::PAID, 'total_amount' => 1000]);
+            $order->items()->create(['product_id' => $old->id, 'quantity' => 1, 'price' => 1000, 'discount' => 0]);
+            $this->payment($order, 1000);
+
+            // Как в админке: сначала добавили новый товар, потом убрали старый.
+            $order = $this->save($order, [...$this->rows($order), ['product_id' => $new->id, 'quantity' => 1, 'price' => (float) $new->price]]);
+            $order = $this->save($order, array_values(array_filter($this->rows($order), fn ($row) => $row['product_id'] === $new->id)));
+
+            $result = app(OrderPaymentBalance::class)->forOrder($order);
+            $this->assertSame($state, $result['state']);
+            $this->assertSame($balance, $result['balance']);
+            $this->assertSame(1, $order->items->count());
+        }
+    }
 }

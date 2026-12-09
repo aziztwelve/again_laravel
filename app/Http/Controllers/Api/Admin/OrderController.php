@@ -471,6 +471,11 @@ class OrderController extends Controller
         if ($reason = $this->orderUpdateService->compositionLockedReason($order, $data)) {
             return $this->errorResponse($reason, 422);
         }
+        // Пустой список позиций раньше молча игнорировался: менеджер удалял единственный товар, видел
+        // «Заказ обновлён», а товар оставался. Теперь явный отказ с подсказкой (замена: сначала добавить новый).
+        if (array_key_exists('items', $data) && is_array($data['items']) && $data['items'] === []) {
+            return $this->errorResponse('В заказе должна остаться хотя бы одна позиция. Чтобы заменить товар, сначала добавьте новый, потом удалите старый.', 422);
+        }
         if (isset($data['items']) && is_array($data['items'])
             && $problem = $this->orderUpdateService->shopGiftProblem($order, $data['items'])) {
             return $this->errorResponse($problem, 422);
