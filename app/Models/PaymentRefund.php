@@ -15,11 +15,17 @@ class PaymentRefund extends Model
     public const SOURCE_MANUAL = 'manual';
     public const SOURCE_LEGACY = 'legacy';
 
+    /** Возврат разницы после изменения суммы заказа: входит в «Расчёты». */
+    public const KIND_BALANCE = 'balance';
+    /** Компенсация клиенту без изменения суммы заказа (отгруженный заказ): в долг заказа не превращается. */
+    public const KIND_COMPENSATION = 'compensation';
+
     protected $fillable = [
         'payment_id',
         'order_id',
         'amount',
         'source',
+        'kind',
         'provider_refund_id',
         'user_id',
         'reason',

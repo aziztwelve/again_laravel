@@ -139,7 +139,7 @@ class PaymentRefundService
      *
      * @throws \DomainException текст можно показывать менеджеру
      */
-    public function refundViaApi(Order $order, Payment $payment, float $amount, ?int $userId, ?string $reason): PaymentRefund
+    public function refundViaApi(Order $order, Payment $payment, float $amount, ?int $userId, ?string $reason, string $kind = PaymentRefund::KIND_BALANCE): PaymentRefund
     {
         $amount = round($amount, 2);
         $this->assertRefundable($order, $payment, $amount);
@@ -167,8 +167,9 @@ class PaymentRefundService
             $refund = $payment->refunds()->where('id', '>', $before)->latest('id')->first();
             if (! $refund) {
                 $refund = $this->record($payment, $amount, PaymentRefund::SOURCE_API, null, $userId, $reason);
+                $refund->update(['kind' => $kind]);
             } else {
-                $refund->update(['user_id' => $userId, 'reason' => $reason]);
+                $refund->update(['user_id' => $userId, 'reason' => $reason, 'kind' => $kind]);
             }
         } finally {
             $lock->release();
@@ -184,12 +185,13 @@ class PaymentRefundService
      *
      * @throws \DomainException
      */
-    public function markManual(Order $order, Payment $payment, float $amount, ?int $userId, ?string $reason): PaymentRefund
+    public function markManual(Order $order, Payment $payment, float $amount, ?int $userId, ?string $reason, string $kind = PaymentRefund::KIND_BALANCE): PaymentRefund
     {
         $amount = round($amount, 2);
         $this->assertRefundable($order, $payment, $amount);
 
         $refund = $this->record($payment, $amount, PaymentRefund::SOURCE_MANUAL, null, $userId, $reason);
+        $refund->update(['kind' => $kind]);
         $this->logRefund($order, $payment, $refund);
 
         return $refund;
@@ -254,7 +256,8 @@ class PaymentRefundService
             default => 'через платёжную систему',
         };
 
-        $text = 'Возврат '.number_format((float) $refund->amount, 2, ',', ' ').' ₽ по платежу №'.$payment->id
+        $what = $refund->kind === PaymentRefund::KIND_COMPENSATION ? 'Компенсация клиенту ' : 'Возврат ';
+        $text = $what.number_format((float) $refund->amount, 2, ',', ' ').' ₽ по платежу №'.$payment->id
             .' ('.$payment->provider_label.'): '.$how;
         if (filled($refund->reason)) {
             $text .= '. Причина: '.$refund->reason;

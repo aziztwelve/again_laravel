@@ -725,12 +725,27 @@ class OrderController extends Controller
 
         $service = app(\App\Services\Payment\PaymentRefundService::class);
 
+        // Возврат разницы — когда «Расчёты» показывают «К возврату». С «Отгружен» сумму заказа уже не поменять,
+        // поэтому там можно вернуть и без разницы: это компенсация клиенту, с обязательной причиной; в долг заказа
+        // она не превращается.
+        $balanceState = app(\App\Services\Order\OrderPaymentBalance::class)->forOrder($order)['state'];
+        $kind = \App\Models\PaymentRefund::KIND_BALANCE;
+        if ($balanceState !== 'to_refund') {
+            if (! $this->orderUpdateService->isCompositionLocked($order)) {
+                return $this->errorResponse('Клиенту нечего возвращать: сначала измените сумму заказа (промокод, цена, состав), тогда появится «К возврату».', 422);
+            }
+            if (trim((string) ($data['reason'] ?? '')) === '') {
+                return $this->errorResponse('Укажите причину компенсации: она попадёт в историю заказа.', 422);
+            }
+            $kind = \App\Models\PaymentRefund::KIND_COMPENSATION;
+        }
+
         try {
             if (! empty($data['manual'])) {
-                $service->markManual($order, $payment, (float) $data['amount'], $user->id, $data['reason'] ?? null);
+                $service->markManual($order, $payment, (float) $data['amount'], $user->id, $data['reason'] ?? null, $kind);
                 $message = 'Возврат отмечен выполненным';
             } else {
-                $service->refundViaApi($order, $payment, (float) $data['amount'], $user->id, $data['reason'] ?? null);
+                $service->refundViaApi($order, $payment, (float) $data['amount'], $user->id, $data['reason'] ?? null, $kind);
                 $message = 'Возврат выполнен';
             }
         } catch (\DomainException $e) {

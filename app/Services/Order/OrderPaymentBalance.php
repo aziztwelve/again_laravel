@@ -29,6 +29,7 @@ class OrderPaymentBalance
      *     total: float,
      *     paid: float,
      *     refunded: float,
+     *     compensated: float,
      *     net_paid: float,
      *     balance: float|null,
      *     state: string,
@@ -49,42 +50,52 @@ class OrderPaymentBalance
         $outside = false;
         if ($payments->isEmpty()) {
             if ($order->payment_status !== PaymentStatus::PAID) {
-                return $this->result($total, 0.0, 0.0, null, false);
+                return $this->result($total, 0.0, 0.0, null, false, 0.0);
             }
             // Оплачен вне системы: платежей нет, считаем оплаченным на всю сумму.
             $outside = true;
             $paid = $total;
             $refunded = 0.0;
+            $compensated = 0.0;
         } else {
             $paid = round((float) $payments->sum('amount'), 2);
-            $refundedByPayment = PaymentRefund::query()
+            $rows = PaymentRefund::query()
                 ->whereIn('payment_id', $payments->pluck('id'))
-                ->selectRaw('payment_id, SUM(amount) as total')
-                ->groupBy('payment_id')
-                ->pluck('total', 'payment_id');
-            // Платёж «Возвращён» вернулся целиком, даже если записи возврата нет (так помечали до учёта частичных).
-            $refunded = round((float) $payments->sum(function (Payment $payment) use ($refundedByPayment) {
-                $rows = (float) ($refundedByPayment[$payment->id] ?? 0);
+                ->selectRaw('payment_id, kind, SUM(amount) as total')
+                ->groupBy('payment_id', 'kind')
+                ->get();
+            $byPayment = fn (int $paymentId, string $kind) => (float) $rows
+                ->where('payment_id', $paymentId)->where('kind', $kind)->sum('total');
 
-                // Вернуть больше суммы платежа нельзя: повтор уведомления провайдера не должен удваивать возврат.
-                return $payment->status === Payment::STATUS_REFUNDED
-                    ? (float) $payment->amount
-                    : min($rows, (float) $payment->amount);
-            }), 2);
+            $refunded = 0.0;
+            $compensated = 0.0;
+            foreach ($payments as $payment) {
+                $amount = (float) $payment->amount;
+                // Компенсация не больше суммы платежа: повтор уведомления провайдера не должен её удваивать.
+                $comp = min($byPayment($payment->id, PaymentRefund::KIND_COMPENSATION), $amount);
+                // Платёж «Возвращён» вернулся целиком, даже если записи возврата нет (так помечали до учёта частичных).
+                $back = $payment->status === Payment::STATUS_REFUNDED
+                    ? $amount - $comp
+                    : min($byPayment($payment->id, PaymentRefund::KIND_BALANCE), $amount - $comp);
+                $refunded += $back;
+                $compensated += $comp;
+            }
+            $refunded = round($refunded, 2);
+            $compensated = round($compensated, 2);
         }
 
         // Отменённый и возвращённый заказ: итог уже не про клиента, «к доплате» тут было бы ложным.
         if ($this->isClosedWithRefund($order)) {
-            return $this->result($total, $paid, $refunded, null, $outside);
+            return $this->result($total, $paid, $refunded, null, $outside, $compensated);
         }
 
-        $netPaid = round($paid - $refunded, 2);
-        $balance = round($total - $netPaid, 2);
+        // Компенсация клиенту в расчёт долга не входит: сумма заказа осталась прежней, клиент ничего не должен.
+        $balance = round($total - ($paid - $refunded), 2);
         if (abs($balance) < self::EPSILON) {
             $balance = 0.0;
         }
 
-        return $this->result($total, $paid, $refunded, $balance, $outside);
+        return $this->result($total, $paid, $refunded, $balance, $outside, $compensated);
     }
 
     /** Остаток к доплате (0, если доплачивать нечего). */
@@ -109,7 +120,7 @@ class OrderPaymentBalance
             || in_array($order->status, [OrderStatus::CANCELLED, OrderStatus::RETURN_PAYMENT], true);
     }
 
-    private function result(float $total, float $paid, float $refunded, ?float $balance, bool $outside): array
+    private function result(float $total, float $paid, float $refunded, ?float $balance, bool $outside, float $compensated = 0.0): array
     {
         $state = match (true) {
             $balance === null => 'none',
@@ -122,7 +133,8 @@ class OrderPaymentBalance
             'total' => $total,
             'paid' => $paid,
             'refunded' => $refunded,
-            'net_paid' => round($paid - $refunded, 2),
+            'compensated' => round($compensated, 2),
+            'net_paid' => round($paid - $refunded - $compensated, 2),
             'balance' => $balance,
             'state' => $state,
             'outside_system' => $outside,

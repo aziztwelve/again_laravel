@@ -46,6 +46,18 @@ class PartialRefundTest extends TestCase
         Sanctum::actingAs(User::factory()->create());
     }
 
+    /**
+     * Оплаченный заказ, сумму которого уже снизили до нуля: вся оплата «К возврату». Для проверок самого возврата
+     * (сервер возвращает разницу только при «К возврату», а без разницы — лишь компенсацию у отгруженного заказа).
+     */
+    private function orderToRefund(float $paid, string $provider = 'cloudpayment'): array
+    {
+        [$order, $payment] = $this->paidOrder($paid, $provider);
+        $order->update(['total_amount' => 0]);
+
+        return [$order->fresh(), $payment];
+    }
+
     private function paidOrder(float $total, string $provider = 'cloudpayment', ?float $paid = null): array
     {
         $order = Order::factory()->create([
@@ -111,7 +123,7 @@ class PartialRefundTest extends TestCase
 
     public function test_refund_cannot_exceed_what_is_left_on_the_payment(): void
     {
-        [$order, $payment] = $this->paidOrder(1000);
+        [$order, $payment] = $this->orderToRefund(1000);
         $this->fakeCloudPayments();
 
         $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 600])->assertOk();
@@ -125,7 +137,7 @@ class PartialRefundTest extends TestCase
 
     public function test_refunding_the_rest_marks_the_payment_refunded(): void
     {
-        [$order, $payment] = $this->paidOrder(1000);
+        [$order, $payment] = $this->orderToRefund(1000);
         $this->fakeCloudPayments();
 
         $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 1000])->assertOk();
@@ -146,7 +158,7 @@ class PartialRefundTest extends TestCase
 
     public function test_provider_rejection_records_nothing(): void
     {
-        [$order, $payment] = $this->paidOrder(1000);
+        [$order, $payment] = $this->orderToRefund(1000);
         Http::fake(['api.cloudpayments.ru/payments/refund' => Http::response(['Success' => false, 'Message' => 'Refund not allowed'])]);
 
         $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 100])
@@ -158,7 +170,7 @@ class PartialRefundTest extends TestCase
 
     public function test_robokassa_part_is_marked_manually_and_not_sent_to_the_provider(): void
     {
-        [$order, $payment] = $this->paidOrder(2000, 'robokassa');
+        [$order, $payment] = $this->orderToRefund(2000, 'robokassa');
         Http::fake();
 
         $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 300])
@@ -179,7 +191,7 @@ class PartialRefundTest extends TestCase
 
     public function test_webhook_for_the_refund_made_from_the_admin_does_not_double_it(): void
     {
-        [$order, $payment] = $this->paidOrder(1000);
+        [$order, $payment] = $this->orderToRefund(1000);
         $payment->update(['provider_payment_id' => '9001']);
         $this->fakeCloudPayments(7001);
         $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 400])->assertOk();
@@ -209,7 +221,7 @@ class PartialRefundTest extends TestCase
 
     public function test_webhook_without_a_refund_id_adopts_the_api_record(): void
     {
-        [$order, $payment] = $this->paidOrder(1000);
+        [$order, $payment] = $this->orderToRefund(1000);
         $payment->update(['provider_payment_id' => '9001']);
         Http::fake(['api.cloudpayments.ru/payments/refund' => Http::response(['Success' => true, 'Model' => []])]);
         $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 400])->assertOk();
@@ -223,7 +235,7 @@ class PartialRefundTest extends TestCase
 
     public function test_cancel_payment_button_returns_only_what_is_left_and_moves_the_order_to_return(): void
     {
-        [$order, $payment] = $this->paidOrder(1000);
+        [$order, $payment] = $this->orderToRefund(1000);
         // Два вызова API подряд: у каждого возврата свой номер транзакции, как у CloudPayments.
         Http::fake(['api.cloudpayments.ru/payments/refund' => Http::sequence()
             ->push(['Success' => true, 'Model' => ['TransactionId' => 7010]])
@@ -294,7 +306,7 @@ class PartialRefundTest extends TestCase
 
     public function test_client_gets_one_short_message_with_the_refunded_amount(): void
     {
-        [$order, $payment] = $this->paidOrder(3000);
+        [$order, $payment] = $this->orderToRefund(3000);
         $order = $this->withClient($order);
         $this->fakeCloudPayments();
 
@@ -315,7 +327,7 @@ class PartialRefundTest extends TestCase
 
     public function test_repeated_webhook_and_manual_mark_notify_once_per_refund(): void
     {
-        [$order, $payment] = $this->paidOrder(3000);
+        [$order, $payment] = $this->orderToRefund(3000);
         $order = $this->withClient($order);
         $payment->update(['provider_payment_id' => '9001']);
 
@@ -323,7 +335,7 @@ class PartialRefundTest extends TestCase
         $this->webhook(['TransactionId' => 7030, 'PaymentTransactionId' => 9001, 'Amount' => 100, 'Currency' => 'RUB'])->assertOk();
         Bus::assertDispatchedTimes(SendNotificationJob::class, 1);
 
-        [$robokassaOrder, $robokassaPayment] = $this->paidOrder(2000, 'robokassa');
+        [$robokassaOrder, $robokassaPayment] = $this->orderToRefund(2000, 'robokassa');
         $robokassaOrder = $this->withClient($robokassaOrder, 'client-robokassa@example.com', '4243');
         $this->postJson("/api/orders/{$robokassaOrder->id}/refunds", ['payment_id' => $robokassaPayment->id, 'amount' => 300, 'manual' => true])->assertOk();
         Bus::assertDispatchedTimes(SendNotificationJob::class, 2);
@@ -346,7 +358,7 @@ class PartialRefundTest extends TestCase
 
     public function test_order_without_contacts_is_refunded_without_a_message(): void
     {
-        [$order, $payment] = $this->paidOrder(1000);
+        [$order, $payment] = $this->orderToRefund(1000);
         $this->fakeCloudPayments();
 
         $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 100])->assertOk();
@@ -389,7 +401,7 @@ class PartialRefundTest extends TestCase
 
     public function test_provider_notification_about_a_recorded_refund_is_kept_on_the_record(): void
     {
-        [$order, $payment] = $this->paidOrder(1000);
+        [$order, $payment] = $this->orderToRefund(1000);
         $payment->update(['provider_payment_id' => '9001']);
         $this->fakeCloudPayments(7060);
         $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 300])->assertOk();
@@ -400,6 +412,74 @@ class PartialRefundTest extends TestCase
         $this->assertSame(1, $payment->refunds()->count());
         $this->assertSame('Completed', data_get($refund->provider_data, 'refund_webhook.Status'), 'итог возврата из уведомления сохранён');
         $this->assertNotNull(data_get($refund->provider_data, 'refund'), 'ответ API тоже на месте');
+    }
+
+    // === Компенсация у отгруженного заказа (сумму уже не поменять) ===
+
+    public function test_shipped_order_can_compensate_the_client_without_becoming_a_debt(): void
+    {
+        [$order, $payment] = $this->paidOrder(3000);
+        $order->update(['status' => OrderStatus::SHIPPED]);
+        $this->fakeCloudPayments(7070);
+
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 250, 'reason' => 'Не применился промокод'])
+            ->assertOk()
+            ->assertJsonPath('payment_balance.state', 'settled')
+            ->assertJsonPath('payment_balance.compensated', 250)
+            ->assertJsonPath('payment_balance.refunded', 0);
+
+        $refund = $payment->refunds()->first();
+        $this->assertSame('compensation', $refund->kind);
+        $this->assertSame(Payment::STATUS_COMPLETED, $payment->fresh()->status);
+        $this->assertSame(OrderStatus::SHIPPED, $order->fresh()->status);
+        $this->assertTrue($order->history()->where('description', 'like', 'Компенсация клиенту 250,00 ₽%')->exists());
+        Http::assertSent(fn (Request $request) => (float) $request['Amount'] === 250.0);
+    }
+
+    public function test_compensation_needs_a_reason_and_a_locked_order(): void
+    {
+        [$order, $payment] = $this->paidOrder(3000);
+        Http::fake();
+
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 250, 'reason' => 'x'])
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'Клиенту нечего возвращать: сначала измените сумму заказа (промокод, цена, состав), тогда появится «К возврату».');
+
+        $order->update(['status' => OrderStatus::DELIVERED]);
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 250, 'reason' => '  '])
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'Укажите причину компенсации: она попадёт в историю заказа.');
+
+        Http::assertNothingSent();
+        $this->assertSame(0, $payment->refunds()->count());
+    }
+
+    public function test_refund_of_the_difference_stays_a_balance_refund(): void
+    {
+        [$order, $payment] = $this->paidOrder(3000);
+        $order->update(['total_amount' => 2750]);
+        $this->fakeCloudPayments(7080);
+
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 250])->assertOk();
+
+        $this->assertSame('balance', $payment->refunds()->first()->kind);
+        $balance = app(OrderPaymentBalance::class)->forOrder($order->fresh());
+        $this->assertSame(250.0, $balance['refunded']);
+        $this->assertSame(0.0, $balance['compensated']);
+        $this->assertSame('settled', $balance['state']);
+    }
+
+    public function test_robokassa_compensation_is_marked_manually(): void
+    {
+        [$order, $payment] = $this->paidOrder(2000, 'robokassa');
+        $order->update(['status' => OrderStatus::SHIPPED]);
+        Http::fake();
+
+        $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 300, 'manual' => true, 'reason' => 'Забытый промокод'])
+            ->assertOk()
+            ->assertJsonPath('payment_balance.compensated', 300)
+            ->assertJsonPath('payment_balance.state', 'settled');
+        Http::assertNothingSent();
     }
 }
 
