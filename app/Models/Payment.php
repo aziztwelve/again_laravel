@@ -17,9 +17,15 @@ class Payment extends Model
     const STATUS_FAILED = 'failed';
     const STATUS_REFUNDED = 'refunded';
 
+    /** Обычная оплата заказа. */
+    const KIND_PAYMENT = 'payment';
+    /** Доплата остатка по уже оплаченному заказу. */
+    const KIND_TOPUP = 'topup';
+
     protected $fillable = [
         'order_id',
         'provider',
+        'kind',
         'amount',
         'currency',
         'status',
@@ -105,6 +111,11 @@ class Payment extends Model
         }
 
         return max(0.0, round((float) $this->amount - $this->refundedAmount(), 2));
+    }
+
+    public function isTopup(): bool
+    {
+        return $this->kind === self::KIND_TOPUP;
     }
 
     public function isCompleted(): bool

@@ -100,6 +100,47 @@ class OrderMessageBuilder
      * @return array{message:string, html:string, subject:string}
      */
     /**
+     * Сообщение «Нужна доплата по заказу» со ссылкой на страницу заказа, где клиент оплачивает остаток.
+     * Причина (например, «Добавили товар по вашей просьбе») пишется клиенту: её вводит менеджер для этого.
+     *
+     * @return array{message: string, html: string, subject: string}
+     */
+    public function buildOrderTopup(Order $order, float $amount, ?string $reason = null): array
+    {
+        $orderNumber = $order->order_number ?? $order->id;
+        $money = OrderMessageText::money($amount);
+        $total = OrderMessageText::money((float) $order->total_amount);
+        $orderUrl = filled($order->view_token) ? PublicUrl::to('/orders/'.$order->view_token) : null;
+        $reason = filled($reason) ? trim((string) $reason) : null;
+
+        $blocks = [[
+            OrderMessageText::greeting($order),
+            "По заказу №{$orderNumber} нужна доплата {$money}: сумма заказа теперь {$total}.",
+        ]];
+        if ($reason) {
+            $blocks[] = ['Что изменилось: '.$reason];
+        }
+        if ($orderUrl) {
+            $blocks[] = [['label' => 'Оплатить доплату', 'url' => $orderUrl]];
+        }
+
+        $body = view('emails.order-topup', [
+            'greeting' => OrderMessageText::greeting($order),
+            'money' => $money,
+            'total' => $total,
+            'orderNumber' => $orderNumber,
+            'reason' => $reason,
+            'orderUrl' => $orderUrl,
+        ])->render();
+
+        return [
+            'message' => OrderMessageText::plain($blocks),
+            'html' => view('emails.shell', ['title' => "Доплата по заказу {$orderNumber}", 'body' => $body])->render(),
+            'subject' => "AGAIN | Доплата по заказу {$orderNumber}",
+        ];
+    }
+
+    /**
      * Сообщение «Мы оформили возврат». Не «вернули»: возврат по СБП провайдер проводит позже, итог приходит
      * отдельным уведомлением. Причину возврата клиенту не пишем: она служебная и остаётся в истории заказа.
      *

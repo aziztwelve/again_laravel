@@ -1038,6 +1038,8 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::post('/{order}/cancel', [OrderController::class, 'cancel'])->name('cancel');
         Route::post('/{order}/refund-payment', [OrderController::class, 'refundPayment'])->name('refund-payment');
         Route::post('/{order}/refunds', [OrderController::class, 'refund'])->name('refunds');
+        Route::post('/{order}/topup', [OrderController::class, 'requestTopup'])->name('topup.request');
+        Route::delete('/{order}/topup', [OrderController::class, 'cancelTopup'])->name('topup.cancel');
         Route::post('/{order}/items', [OrderController::class, 'addItems'])->name('add-items');
         Route::delete('/{order}/items/{item}', [OrderController::class, 'removeItem'])->name('remove-item');
         Route::post('/{order}/send-email', [OrderController::class, 'sendEmail'])->name('send-email');

@@ -128,6 +128,8 @@ class OrderViewController extends Controller
             // Блок «Расчёты»: оплачено, возвращено, итог, к доплате или к возврату (деньги не двигает).
             'payment_balance' => app(OrderPaymentBalance::class)->forOrder($order),
             'refundable_payments' => app(PaymentRefundService::class)->refundablePayments($order),
+            // Доплата: ссылка клиенту на оплату остатка.
+            'topup' => app(\App\Services\Order\OrderTopupService::class)->state($order),
             // С «Отгружен» состав и сумма заказа закрыты для правок (решение Q4).
             'composition_locked' => app(OrderUpdateService::class)->isCompositionLocked($order),
             'tasks' => $this->formatTasks($order),

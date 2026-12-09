@@ -175,6 +175,11 @@ class PublicOrderController extends Controller
             // страницу оплаты Robokassa. Пароли и подпись во фронт не уходят.
             'robokassa_available' => app(RobokassaService::class)->isAvailableForOrder($order),
             'total_amount' => (float) $order->total_amount,
+            // Доплата: менеджер отправил ссылку, и по заказу есть остаток. Витрина показывает «Доплатить X ₽».
+            'topup' => [
+                'available' => $order->isTopupOpen(),
+                'amount' => $order->isTopupOpen() ? $order->amountToPay() : 0.0,
+            ],
             // discount_amount уже = total_items_discount + total_promo_discount
             // (см. OrderDiscountService::recalculate), складывать компоненты
             // повторно нельзя — выдаст удвоенную скидку в публичном виде.

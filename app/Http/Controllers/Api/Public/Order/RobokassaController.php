@@ -42,7 +42,7 @@ class RobokassaController extends Controller
         }
 
         $order = Order::query()->with(['client'])->where('view_token', $viewToken)->first();
-        if (! $order || ! $service->supports($order->payment_method) || ! $service->isAllowedForOrder($order) || ! $order->canBePaid()) {
+        if (! $order || ! $service->supports($order->payment_method) || ! $service->isAllowedForOrder($order) || ! $order->canAcceptPayment()) {
             return response()->json(['success' => false, 'message' => 'Для этого заказа недоступна онлайн-оплата.'], 422);
         }
 

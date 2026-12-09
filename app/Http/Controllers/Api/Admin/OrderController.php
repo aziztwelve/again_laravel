@@ -771,6 +771,39 @@ class OrderController extends Controller
     }
 
     /**
+     * Отправить клиенту ссылку на доплату остатка (кнопка в блоке «Расчёты»). Деньги не списываются:
+     * платёж создаётся, когда клиент нажимает «Доплатить» на странице заказа.
+     */
+    public function requestTopup(Request $request, Order $order): JsonResponse
+    {
+        if (! $this->orderAuthorizationService->canUpdate($request->user())) {
+            return $this->errorResponse('Доступ запрещён', 403);
+        }
+
+        $data = $request->validate(['reason' => 'nullable|string|max:255']);
+
+        try {
+            $state = app(\App\Services\Order\OrderTopupService::class)->request($order, $request->user()->id, $data['reason'] ?? null);
+        } catch (\DomainException $e) {
+            return $this->errorResponse($e->getMessage(), 422);
+        }
+
+        return $this->successResponse('Ссылка на доплату отправлена клиенту', ['topup' => $state]);
+    }
+
+    /** Отозвать ссылку на доплату. */
+    public function cancelTopup(Request $request, Order $order): JsonResponse
+    {
+        if (! $this->orderAuthorizationService->canUpdate($request->user())) {
+            return $this->errorResponse('Доступ запрещён', 403);
+        }
+
+        return $this->successResponse('Ссылка на доплату отозвана', [
+            'topup' => app(\App\Services\Order\OrderTopupService::class)->cancel($order),
+        ]);
+    }
+
+    /**
      * Удаление заказа
      */
     public function destroy(Request $request, Order $order): JsonResponse

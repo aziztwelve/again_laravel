@@ -50,6 +50,8 @@ class Order extends Model
         'payment_provider',
         'payment_id',
         'paid_at',
+        'topup_requested_at',
+        'topup_requested_by',
         'source',
         'utm_source',
         'utm_medium',
@@ -113,6 +115,7 @@ class Order extends Model
         'total_amount' => 'decimal:2',
         'discount_amount' => 'decimal:2',
         'paid_at' => 'datetime',
+        'topup_requested_at' => 'datetime',
         'order_page_opened_at' => 'datetime',
         'payment_interface_started_at' => 'datetime',
         'reservation_expires_at' => 'datetime',
@@ -414,6 +417,42 @@ class Order extends Model
             PaymentStatus::PENDING,
             PaymentStatus::FAILED,
         ]);
+    }
+
+    /**
+     * Открыта ли доплата: заказ оплачен, менеджер отправил клиенту ссылку и по «Расчётам» ещё есть долг.
+     * Без метки менеджера оплатить оплаченный заказ нельзя.
+     */
+    public function isTopupOpen(): bool
+    {
+        if ($this->payment_status !== PaymentStatus::PAID || $this->topup_requested_at === null) {
+            return false;
+        }
+        if (in_array($this->status, [OrderStatus::CANCELLED, OrderStatus::RETURN_PAYMENT], true)) {
+            return false;
+        }
+
+        return app(\App\Services\Order\OrderPaymentBalance::class)->amountDue($this) >= 0.01;
+    }
+
+    /** Можно ли принять онлайн-платёж: обычная оплата (не оплачен или ошибка) или открытая доплата. */
+    public function canAcceptPayment(): bool
+    {
+        return $this->canBePaid() || $this->isTopupOpen();
+    }
+
+    /** Сумма следующего платежа: остаток при доплате, иначе полная сумма заказа. */
+    public function amountToPay(): float
+    {
+        return $this->isTopupOpen()
+            ? app(\App\Services\Order\OrderPaymentBalance::class)->amountDue($this)
+            : round((float) $this->total_amount, 2);
+    }
+
+    /** Вид нового платежа: доплата, если заказ уже оплачен. */
+    public function nextPaymentKind(): string
+    {
+        return $this->isTopupOpen() ? Payment::KIND_TOPUP : Payment::KIND_PAYMENT;
     }
 
     public function updateTotalAmount(): void

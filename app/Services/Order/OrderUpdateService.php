@@ -296,6 +296,8 @@ class OrderUpdateService
             $this->historyService->logDetails($order, $detailsBefore, $this->historyService->detailsSnapshot($order));
             // Изменился итог оплаченного заказа: записываем, сколько доплатить или вернуть (деньги не двигаем).
             app(OrderRecalculationService::class)->logBalanceChange($order, (float) $originalSnapshot['total_amount']);
+            // Правка закрыла остаток: ссылка на доплату больше не нужна, снимаем метку.
+            app(OrderTopupService::class)->closeIfSettled($order->fresh());
 
             // Если заказ уже выгружен в МойСклад: полная выгрузка нужна, только когда реально изменилось
             // то, что хранится в документе, — она заодно возвращает туда статус сайта. Если менялись лишь

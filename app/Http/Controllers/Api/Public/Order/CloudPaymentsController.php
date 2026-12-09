@@ -6,6 +6,7 @@ use App\Enums\PaymentStatus;
 use App\Http\Controllers\Controller;
 use App\Models\Order;
 use App\Models\Payment;
+use App\Services\Order\OrderTopupService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -42,11 +43,13 @@ class CloudPaymentsController extends Controller
 
         $order = Order::query()->where('view_token', $viewToken)->first();
         $allowedMethods = self::WIDGET_METHODS[$order?->payment_method ?? ''] ?? null;
-        if (! $order || ! $order->canBePaid() || ! $allowedMethods) {
+        if (! $order || ! $order->canAcceptPayment() || ! $allowedMethods) {
             return response()->json(['success' => false, 'message' => 'Для этого заказа недоступна онлайн-оплата.'], 422);
         }
 
-        $amount = round((float) $order->total_amount, 2);
+        // Доплата по оплаченному заказу: платим остаток, а не весь заказ.
+        $kind = $order->nextPaymentKind();
+        $amount = $order->amountToPay();
         if ($amount <= 0) {
             return response()->json(['success' => false, 'message' => 'Для заказа нет суммы к оплате.'], 422);
         }
@@ -54,11 +57,15 @@ class CloudPaymentsController extends Controller
         // CloudKassir формирует кассовый чек из receipt, переданного в Widget.
         // В цену строки кладём цену до скидки, а amount оставляем итогом строки:
         // так скидка не становится отдельной отрицательной товарной позицией.
-        $receipt = $this->buildReceipt($order, $amount);
+        // Чек доплаты — одна строка на сумму остатка (временно, до решения бухгалтера по чекам доплат).
+        $receipt = $kind === Payment::KIND_TOPUP
+            ? $this->buildTopupReceipt($order, $amount)
+            : $this->buildReceipt($order, $amount);
 
         $payment = Payment::create([
             'order_id' => $order->id,
             'provider' => 'cloudpayment',
+            'kind' => $kind,
             'amount' => $amount,
             'currency' => 'RUB',
             'status' => Payment::STATUS_PENDING,
@@ -78,7 +85,7 @@ class CloudPaymentsController extends Controller
                 'publicTerminalId' => config('payment.providers.cloudpayment.public_id'),
                 'amount' => $amount,
                 'currency' => 'RUB',
-                'description' => "Оплата заказа №{$order->order_number}",
+                'description' => ($kind === Payment::KIND_TOPUP ? 'Доплата по заказу №' : 'Оплата заказа №').$order->order_number,
                 // В кабинете CloudPayments это поле называется «Номер заказа»:
                 // передаём номер заказа магазина, а платёж находим по metadata.payment_id.
                 'externalId' => (string) $order->order_number,
@@ -106,7 +113,11 @@ class CloudPaymentsController extends Controller
         }
 
         $payment = $this->resolvePayment($request);
-        if (! $payment || ! $this->matchesPayment($payment, $request) || ! $payment->order->canBePaid()) {
+        // Доплата допустима, пока остаток не меньше суммы платежа; обычная оплата — пока заказ не оплачен.
+        $acceptable = $payment && ($payment->isTopup()
+            ? app(OrderTopupService::class)->stillOwed($payment)
+            : $payment->order->canBePaid());
+        if (! $payment || ! $this->matchesPayment($payment, $request) || ! $acceptable) {
             return response()->json(['code' => 12]);
         }
 
@@ -132,9 +143,13 @@ class CloudPaymentsController extends Controller
                 'error_message' => null,
             ]);
 
-            $orderWasUnpaid = ! $payment->order->isPaid();
-            if ($orderWasUnpaid) {
-                $payment->order->updatePaymentStatus(PaymentStatus::PAID, (string) $request->input('TransactionId'));
+            if ($payment->isTopup()) {
+                app(OrderTopupService::class)->paymentCompleted($payment->fresh());
+            } else {
+                $orderWasUnpaid = ! $payment->order->isPaid();
+                if ($orderWasUnpaid) {
+                    $payment->order->updatePaymentStatus(PaymentStatus::PAID, (string) $request->input('TransactionId'));
+                }
             }
         }
 
@@ -219,6 +234,33 @@ class CloudPaymentsController extends Controller
         }
 
         return response()->json(['code' => 0]);
+    }
+
+    /**
+     * Чек доплаты: одна строка на сумму остатка. Позиции заказа уже ушли в чеки прежних оплат.
+     * Временное решение (Q6): вид чека доплаты (аванс или полный расчёт) уточняется у бухгалтера.
+     *
+     * @return array{items: array<int, array<string, float|int|string>>, email?: string, amounts: array<string, float>}
+     */
+    private function buildTopupReceipt(Order $order, float $amount): array
+    {
+        $receipt = [
+            'items' => [[
+                'label' => 'Доплата по заказу №'.($order->order_number ?? $order->id),
+                'price' => $amount,
+                'quantity' => 1,
+                'amount' => $amount,
+                'vat' => (int) config('payment.providers.cloudpayment.receipt_vat', 5),
+            ]],
+            'amounts' => ['electronic' => $amount],
+        ];
+
+        $email = $order->email ?? $order->client?->email;
+        if (filled($email)) {
+            $receipt['email'] = $email;
+        }
+
+        return $receipt;
     }
 
     private function isValidSignature(Request $request): bool

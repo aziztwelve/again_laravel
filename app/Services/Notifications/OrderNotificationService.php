@@ -72,6 +72,44 @@ class OrderNotificationService
     }
 
     /**
+     * Сообщение клиенту со ссылкой на доплату. Одно в минуту на сумму и канал: двойной клик менеджера
+     * второго сообщения не создаёт, а повторная отправка позже, если клиент не заметил, проходит.
+     */
+    public function notifyTopupRequested(Order $order, float $amount, ?string $reason = null): void
+    {
+        $content = $this->orderMessageBuilder->buildOrderTopup($order, $amount, $reason);
+        $key = 'order_topup:'.(int) round($amount * 100).':'.now()->format('YmdHi');
+
+        foreach ($this->customerChannelResolver->resolve($order->client, $order->email) as $recipient) {
+            $data = [
+                'type' => 'order_topup',
+                'order_id' => $order->id,
+                'view_token' => $order->view_token,
+                'subject' => $content['subject'],
+                'mirror_conversation' => [
+                    'source' => $recipient['source'],
+                    'external_id' => $recipient['recipient_id'],
+                    'client_id' => $order->client_id,
+                ],
+            ];
+            if ($recipient['channel'] === 'email') {
+                $data['html'] = $content['html'];
+            }
+
+            $this->transactionalNotificationDispatcher->dispatch(
+                $key,
+                'order',
+                (int) $order->id,
+                $recipient,
+                OrderMessageText::forChannel($recipient['channel'], $content['message']),
+                $data,
+            );
+        }
+
+        Log::info('Order top-up notifications queued', ['order_id' => $order->id, 'amount' => $amount]);
+    }
+
+    /**
      * Сообщение «Мы оформили возврат»: по одному на возврат и канал (ключ — номер записи возврата),
      * поэтому повтор вебхука провайдера второго сообщения не создаёт.
      */

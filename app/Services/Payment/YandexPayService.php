@@ -57,11 +57,12 @@ class YandexPayService
     public function publicConfig(Order $order): array
     {
         return [
-            'available' => $this->isAvailable() && $this->supports($order->payment_method) && $order->canBePaid(),
+            'available' => $this->isAvailable() && $this->supports($order->payment_method) && $order->canAcceptPayment(),
             'env' => config('payment.providers.yandexpay.env') === 'production' ? 'PRODUCTION' : 'SANDBOX',
             'merchant_id' => (string) config('payment.providers.yandexpay.merchant_id'),
             'currency_code' => 'RUB',
-            'total_amount' => $this->money((float) $order->total_amount),
+            // При доплате форма открывается на сумму остатка.
+            'total_amount' => $this->money($order->amountToPay()),
             'available_payment_methods' => self::AVAILABLE_METHODS,
             'preferred_payment_method' => self::METHODS[$order->payment_method] ?? null,
         ];
@@ -82,19 +83,21 @@ class YandexPayService
         if (! $this->supports($order->payment_method)) {
             throw new RuntimeException('Для этого заказа недоступна оплата Яндекс Пэй.');
         }
-        if ($order->isPaid()) {
+        if ($order->isPaid() && ! $order->isTopupOpen()) {
             throw new RuntimeException('Заказ уже оплачен.');
         }
-        if (! $order->canBePaid()) {
+        if (! $order->canAcceptPayment()) {
             throw new RuntimeException('Для этого заказа недоступна онлайн-оплата.');
         }
 
-        $amount = round((float) $order->total_amount, 2);
+        // Доплата по оплаченному заказу: платим остаток, а не весь заказ.
+        $kind = $order->nextPaymentKind();
+        $amount = $order->amountToPay();
         if ($amount <= 0) {
             throw new RuntimeException('Для заказа нет суммы к оплате.');
         }
 
-        $payment = $this->currentAttempt($order, $amount);
+        $payment = $this->currentAttempt($order, $amount, $kind);
 
         // Ссылка живёт ttl секунд. Пока попытка свежая, отдаём сохранённую
         // ссылку: так двойной клик не порождает второй запрос в Яндекс Пэй.
@@ -104,7 +107,7 @@ class YandexPayService
         }
 
         $externalOrderId = (string) $payment->provider_payment_id;
-        $response = $this->request('post', '/api/merchant/v1/orders', $this->payload($order, $externalOrderId));
+        $response = $this->request('post', '/api/merchant/v1/orders', $this->payload($order, $externalOrderId, $payment));
         $paymentUrl = data_get($response, 'data.paymentUrl');
         if (! is_string($paymentUrl) || $paymentUrl === '') {
             throw new RuntimeException('Яндекс Пэй не вернул ссылку на оплату.');
@@ -214,7 +217,7 @@ class YandexPayService
         if (! $payment || ! $payment->order) {
             throw new YandexPayWebhookException('ORDER_NOT_FOUND', 'Платёж Яндекс Пэй не найден.', 404);
         }
-        if ($payment->order->isPaid() && ! $payment->isCompleted()) {
+        if (! $payment->isTopup() && $payment->order->isPaid() && ! $payment->isCompleted()) {
             throw new YandexPayWebhookException('CONFLICT', 'Заказ уже оплачен другим платежом.', 409);
         }
 
@@ -232,12 +235,14 @@ class YandexPayService
      * заказа изменилась: `orderId` в Яндекс Пэй переиспользовать нельзя,
      * он уже в терминальном состоянии.
      */
-    private function currentAttempt(Order $order, float $amount): Payment
+    private function currentAttempt(Order $order, float $amount, string $kind = Payment::KIND_PAYMENT): Payment
     {
-        return DB::transaction(function () use ($order, $amount): Payment {
+        return DB::transaction(function () use ($order, $amount, $kind): Payment {
+            // Попытки одного вида: завершённая оплата заказа не мешает доплате, и наоборот.
             $existing = Payment::query()
                 ->where('order_id', $order->id)
                 ->where('provider', self::PROVIDER)
+                ->where('kind', $kind)
                 ->lockForUpdate()
                 ->latest('id')
                 ->first();
@@ -266,6 +271,7 @@ class YandexPayService
             $payment = Payment::create([
                 'order_id' => $order->id,
                 'provider' => self::PROVIDER,
+                'kind' => $kind,
                 'amount' => $amount,
                 'currency' => 'RUB',
                 'status' => Payment::STATUS_PENDING,
@@ -305,8 +311,9 @@ class YandexPayService
     private function applyRemoteStatus(Payment $payment, array $remoteOrder, array $context): void
     {
         $status = (string) ($remoteOrder['paymentStatus'] ?? '');
+        $topupPayment = null;
 
-        DB::transaction(function () use ($payment, $remoteOrder, $context, $status): void {
+        DB::transaction(function () use ($payment, $remoteOrder, $context, $status, &$topupPayment): void {
             /** @var Payment|null $locked */
             $locked = Payment::query()->with('order')->whereKey($payment->getKey())->lockForUpdate()->first();
             if (! $locked || ! $locked->order) {
@@ -326,7 +333,10 @@ class YandexPayService
                     'provider_data' => $providerData,
                     'error_message' => null,
                 ]);
-                if (! $locked->order->isPaid()) {
+                if ($locked->isTopup()) {
+                    // Доплата: заказ уже оплачен, статус не трогаем.
+                    $topupPayment = $locked;
+                } elseif (! $locked->order->isPaid()) {
                     $locked->order->updatePaymentStatus(PaymentStatus::PAID, (string) $locked->provider_payment_id);
                 }
 
@@ -352,6 +362,11 @@ class YandexPayService
             // PENDING/AUTHORIZED/возвраты: локальное состояние не меняем и не
             // трогаем запись, чтобы не сдвигать срок жизни попытки.
         });
+
+        // Доплата завершена: история и закрытие запроса (вне транзакции).
+        if ($topupPayment !== null) {
+            app(\App\Services\Order\OrderTopupService::class)->paymentCompleted($topupPayment->fresh());
+        }
     }
 
     /** @throws YandexPayWebhookException */
@@ -390,12 +405,21 @@ class YandexPayService
      * Собирает тело запроса создания заказа из серверных данных заказа.
      * Клиентские сумма и состав корзины источником истины не являются.
      */
-    private function payload(Order $order, string $externalOrderId): array
+    private function payload(Order $order, string $externalOrderId, ?Payment $payment = null): array
     {
         $items = [];
         $itemsTotal = 0.0;
 
-        foreach ($order->items()->with('product')->orderBy('id')->get() as $item) {
+        // Доплата: одна позиция на сумму остатка (временно, до решения бухгалтера по чекам доплат, Q6).
+        $topup = $payment?->isTopup() === true;
+        $lines = $topup ? collect() : $order->items()->with('product')->orderBy('id')->get();
+        if ($topup) {
+            $topupAmount = round((float) $payment->amount, 2);
+            $itemsTotal = $topupAmount;
+            $items[] = $this->cartItem('topup-'.$order->id.'-'.$payment->id, 'Доплата по заказу №'.($order->order_number ?? $order->id), 1, $topupAmount);
+        }
+
+        foreach ($lines as $item) {
             /** @var OrderItem $item */
             $quantity = max(1, (int) $item->quantity);
             $unitPrice = round((float) $item->price, 2);
@@ -416,13 +440,13 @@ class YandexPayService
         }
 
         // Доставку Яндекс Пэй ждёт отдельной позицией корзины.
-        $deliveryCost = round((float) $order->delivery_cost, 2);
+        $deliveryCost = $topup ? 0.0 : round((float) $order->delivery_cost, 2);
         if ($deliveryCost > 0) {
             $itemsTotal += $deliveryCost;
             $items[] = $this->cartItem('delivery-'.$order->id, 'Доставка', 1, $deliveryCost);
         }
 
-        $amount = round((float) $order->total_amount, 2);
+        $amount = $topup ? round((float) $payment->amount, 2) : round((float) $order->total_amount, 2);
         $itemsTotal = round($itemsTotal, 2);
         $externalAmount = 0.0;
 

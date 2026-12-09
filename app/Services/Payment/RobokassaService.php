@@ -81,7 +81,7 @@ class RobokassaService
         return $this->supports($order->payment_method)
             && $this->isAvailable()
             && $this->isAllowedForOrder($order)
-            && $order->canBePaid();
+            && $order->canAcceptPayment();
     }
 
     /**
@@ -131,7 +131,9 @@ class RobokassaService
             throw new RuntimeException('Оплата через Robokassa временно недоступна.');
         }
 
-        $amount = round((float) $order->total_amount, 2);
+        // Доплата по оплаченному заказу: платим остаток, а не весь заказ.
+        $kind = $order->nextPaymentKind();
+        $amount = $order->amountToPay();
         if ($amount <= 0) {
             throw new RuntimeException('Для заказа нет суммы к оплате.');
         }
@@ -139,6 +141,7 @@ class RobokassaService
         $payment = Payment::create([
             'order_id' => $order->id,
             'provider' => self::PROVIDER,
+            'kind' => $kind,
             'amount' => $amount,
             'currency' => 'RUB',
             'status' => Payment::STATUS_PENDING,
@@ -269,6 +272,10 @@ class RobokassaService
         // Счёт действует, пока держится бронь заказа: после автоотмены Robokassa не даст оплатить
         // (ошибка 33), как у Яндекс Пэй по времени жизни ссылки. Время — московское, минуты.
         $expires = $order->reservation_expires_at;
+        if ($payment->isTopup()) {
+            // Доплата по оплаченному заказу: бронь уже не нужна, срок счёта не ограничиваем.
+            $expires = null;
+        }
         if ($expires && $expires->isFuture()) {
             $fields['ExpirationDate'] = $expires->copy()->setTimezone('Europe/Moscow')->format('Y-m-d\TH:i');
         }
@@ -279,7 +286,9 @@ class RobokassaService
         $signatureParts = [$login, $outSum, $invId];
 
         $receipt = config('payment.providers.robokassa.send_receipt')
-            ? $this->buildReceipt($order, (float) $payment->amount)
+            ? ($payment->isTopup()
+                ? $this->buildTopupReceipt($order, (float) $payment->amount)
+                : $this->buildReceipt($order, (float) $payment->amount))
             : null;
         if ($receipt !== null) {
             // В подпись и в форму уходит URL-кодированный JSON — как в официальном
@@ -365,6 +374,23 @@ class RobokassaService
     }
 
     /**
+     * Чек доплаты: одна строка на сумму остатка (временно, до решения бухгалтера по чекам доплат, Q6).
+     *
+     * @return array{items: array<int, array<string, mixed>>}
+     */
+    private function buildTopupReceipt(Order $order, float $amount): array
+    {
+        return ['items' => [[
+            'name' => $this->itemName('Доплата по заказу №'.($order->order_number ?? $order->id)),
+            'quantity' => 1,
+            'sum' => round($amount, 2),
+            'payment_method' => 'full_payment',
+            'payment_object' => 'service',
+            'tax' => $this->tax((int) config('payment.providers.robokassa.receipt_vat', 5)),
+        ]]];
+    }
+
+    /**
      * Подпись уведомления Result URL: OutSum:InvId:Пароль2[:Shp_*].
      * OutSum берём ровно в том виде, в каком пришёл (в проде — 6 знаков).
      */
@@ -396,8 +422,9 @@ class RobokassaService
     public function confirmPayment(array $data): Payment
     {
         $invId = (int) ($data['InvId'] ?? 0);
+        $justCompleted = false;
 
-        $payment = DB::transaction(function () use ($data, $invId): Payment {
+        $payment = DB::transaction(function () use ($data, $invId, &$justCompleted): Payment {
             $payment = $this->paymentByInvoice($invId, lock: true);
 
             if (! $payment) {
@@ -415,10 +442,16 @@ class RobokassaService
                     'provider_data' => collect($data)->except('SignatureValue')->all(),
                     'error_message' => null,
                 ]);
+                $justCompleted = true;
             }
 
             return $payment;
         });
+
+        // Доплата: заказ уже оплачен, статус не трогаем; пишем в историю и закрываем запрос на доплату.
+        if ($justCompleted && $payment->isTopup()) {
+            app(\App\Services\Order\OrderTopupService::class)->paymentCompleted($payment->fresh());
+        }
 
         // Статус заказа — вне транзакции и всегда, если заказ ещё не оплачен:
         // так повтор уведомления доводит заказ до «оплачен», даже если прошлая
