@@ -267,6 +267,13 @@ class OrderValidationService
             return ['error' => $activeCheck, 'validated_item' => null];
         }
 
+        // 2.5. У товара с вариантами (размерами) нужно выбрать вариант: без него остаток проверялся бы по сумме
+        // всех размеров, а заказ ушёл бы на склад без размера (заказ 42099, 2026-11-27).
+        $variantCheck = $this->checkVariantSelected($model, $variantId, $index);
+        if ($variantCheck) {
+            return ['error' => $variantCheck, 'validated_item' => null];
+        }
+
         // 3. Проверка остатков
         //        Log::info("Step 3: Checking stock_quantity");
         $stockCheck = $this->checkProductStock($model, $quantity, $index);
@@ -432,6 +439,29 @@ class OrderValidationService
         }
 
         return null;
+    }
+
+    /**
+     * Позиция без варианта допустима только у товара без вариантов. Если у товара есть активные варианты
+     * (размеры), а пришёл он без варианта, оформить его нельзя: это путь «в корзину» из избранного без выбора
+     * размера и старые корзины в браузерах.
+     */
+    private function checkVariantSelected($model, ?int $variantId, int $index): ?array
+    {
+        if ($variantId || $model instanceof ProductVariant || ! $model instanceof Product) {
+            return null;
+        }
+
+        if (! $model->activeVariants()->exists()) {
+            return null;
+        }
+
+        return [
+            'item' => $index,
+            'product_id' => $model->id,
+            'message' => "Выберите размер для товара «{$model->name}»: уберите его из корзины и добавьте со страницы товара, выбрав размер.",
+            'code' => 'VARIANT_REQUIRED',
+        ];
     }
 
     private function checkProductStock($model, int $quantity, int $index): ?array
