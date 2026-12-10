@@ -73,11 +73,15 @@ class PartialRefundTest extends TestCase
         return [$order, $payment];
     }
 
+    /** Возврат принят и сразу подтверждён (карта): CloudPayments отвечает на проверку статуса «Completed». */
     private function fakeCloudPayments(int $refundTransactionId = 7001): void
     {
         Http::fake([
             'api.cloudpayments.ru/payments/refund' => Http::response([
-                'Success' => true, 'Message' => null, 'Model' => ['TransactionId' => $refundTransactionId],
+                'Success' => true, 'Message' => null, 'Model' => ['TransactionId' => $refundTransactionId, 'Status' => 'Created'],
+            ]),
+            'api.cloudpayments.ru/payments/get' => Http::response([
+                'Success' => true, 'Message' => null, 'Model' => ['TransactionId' => $refundTransactionId, 'Status' => 'Completed'],
             ]),
         ]);
     }
@@ -132,7 +136,7 @@ class PartialRefundTest extends TestCase
             ->assertJsonPath('message', 'Сумма возврата больше доступной по платежу: 400,00 ₽.');
 
         $this->assertSame(600.0, $payment->fresh()->refundedAmount());
-        Http::assertSentCount(1);
+        Http::assertSentCount(2); // возврат + проверка его статуса; второй запрос до банка не дошёл
     }
 
     public function test_refunding_the_rest_marks_the_payment_refunded(): void
@@ -237,14 +241,17 @@ class PartialRefundTest extends TestCase
     {
         [$order, $payment] = $this->orderToRefund(1000);
         // Два вызова API подряд: у каждого возврата свой номер транзакции, как у CloudPayments.
-        Http::fake(['api.cloudpayments.ru/payments/refund' => Http::sequence()
-            ->push(['Success' => true, 'Model' => ['TransactionId' => 7010]])
-            ->push(['Success' => true, 'Model' => ['TransactionId' => 7011]])]);
+        Http::fake([
+            'api.cloudpayments.ru/payments/refund' => Http::sequence()
+                ->push(['Success' => true, 'Model' => ['TransactionId' => 7010]])
+                ->push(['Success' => true, 'Model' => ['TransactionId' => 7011]]),
+            'api.cloudpayments.ru/payments/get' => Http::response(['Success' => true, 'Model' => ['Status' => 'Completed']]),
+        ]);
         $this->postJson("/api/orders/{$order->id}/refunds", ['payment_id' => $payment->id, 'amount' => 250])->assertOk();
 
         $this->postJson("/api/orders/{$order->id}/refund-payment")->assertOk();
 
-        Http::assertSent(fn (Request $request) => (float) $request['Amount'] === 750.0);
+        Http::assertSent(fn (Request $request) => str_contains($request->url(), '/payments/refund') && (float) $request['Amount'] === 750.0);
         $this->assertSame(Payment::STATUS_REFUNDED, $payment->fresh()->status);
         $this->assertSame(1000.0, $payment->fresh()->refundedAmount());
         $this->assertSame(OrderStatus::RETURN_PAYMENT, $order->fresh()->status);
@@ -433,7 +440,7 @@ class PartialRefundTest extends TestCase
         $this->assertSame(Payment::STATUS_COMPLETED, $payment->fresh()->status);
         $this->assertSame(OrderStatus::SHIPPED, $order->fresh()->status);
         $this->assertTrue($order->history()->where('description', 'like', 'Компенсация клиенту 250,00 ₽%')->exists());
-        Http::assertSent(fn (Request $request) => (float) $request['Amount'] === 250.0);
+        Http::assertSent(fn (Request $request) => str_contains($request->url(), '/payments/refund') && (float) $request['Amount'] === 250.0);
     }
 
     public function test_compensation_needs_a_reason_and_a_locked_order(): void

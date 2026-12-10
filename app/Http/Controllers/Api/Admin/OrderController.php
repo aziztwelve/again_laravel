@@ -654,6 +654,15 @@ class OrderController extends Controller
             ->first(fn (\App\Models\Payment $candidate) => $candidate->refundableAmount() > 0);
 
         if (! $payment) {
+            // Деньги по платежу уже отправлены в банк и ждут подтверждения: второй запрос только запутает.
+            $waiting = \App\Models\Payment::where('order_id', $order->id)
+                ->where('status', \App\Models\Payment::STATUS_COMPLETED)
+                ->get()
+                ->first(fn (\App\Models\Payment $candidate) => $candidate->pendingRefundAmount() > 0);
+            if ($waiting) {
+                return $this->errorResponse('Возврат уже отправлен в банк и ждёт подтверждения. Статус обновится сам; повторить можно, если банк откажет.', 422);
+            }
+
             return $this->errorResponse('Не найден завершённый платёж для возврата', 422);
         }
 
@@ -661,15 +670,24 @@ class OrderController extends Controller
             $refundable = $payment->refundableAmount();
             $lastRefundId = (int) $payment->refunds()->max('id');
             $success = app('payment')->refundPayment($payment, $refundable);
+            $newRefund = $payment->refunds()->where('id', '>', $lastRefundId)->latest('id')->first();
 
             if (! $success) {
-                return $this->errorResponse('Платёжный провайдер отклонил возврат', 500);
+                $why = $newRefund && $newRefund->isDeclined() && filled($newRefund->failure_reason)
+                    ? ' Причина: '.$newRefund->failure_reason.'.' : '';
+
+                return $this->errorResponse(
+                    $newRefund?->isDeclined()
+                        ? 'Банк отклонил возврат, деньги клиенту не вернулись.'.$why.' Повторите позже.'
+                        : 'Платёжный провайдер отклонил возврат',
+                    422
+                );
             }
 
             // CloudPayments записывает возврат сам. Robokassa и другие провайдеры только помечают платёж
             // возвращённым: записываем возврат здесь, чтобы он попал в «Расчёты», историю и сообщение клиенту.
-            if (! $payment->refunds()->where('id', '>', $lastRefundId)->exists()) {
-                app(\App\Services\Payment\PaymentRefundService::class)->record(
+            if (! $newRefund) {
+                $newRefund = app(\App\Services\Payment\PaymentRefundService::class)->record(
                     $payment->fresh(),
                     $refundable,
                     \App\Models\PaymentRefund::SOURCE_API,
@@ -677,6 +695,8 @@ class OrderController extends Controller
                     $user->id,
                     'Отмена оплаты'
                 );
+            } else {
+                $newRefund->update(['user_id' => $user->id, 'reason' => 'Отмена оплаты']);
             }
 
             $order->update(['status' => \App\Enums\OrderStatus::RETURN_PAYMENT]);
@@ -686,9 +706,13 @@ class OrderController extends Controller
                 'payment_id' => $payment->id,
             ]);
 
+            $pending = $newRefund->isPending();
+
             return $this->successResponse(
-                'Оплата успешно возвращена',
-                ['order' => $order->fresh()]
+                $pending
+                    ? 'Возврат отправлен в банк и ждёт подтверждения (по СБП это может занять несколько часов). Клиенту сообщение уйдёт, когда деньги вернутся; если банк откажет, появится задача.'
+                    : 'Оплата успешно возвращена',
+                ['order' => $order->fresh(), 'refund_status' => $newRefund->status]
             );
         } catch (\Exception $e) {
             Log::error('Failed to refund payment', [
@@ -750,8 +774,10 @@ class OrderController extends Controller
                 $service->markManual($order, $payment, (float) $data['amount'], $user->id, $data['reason'] ?? null, $kind);
                 $message = 'Возврат отмечен выполненным';
             } else {
-                $service->refundViaApi($order, $payment, (float) $data['amount'], $user->id, $data['reason'] ?? null, $kind);
-                $message = 'Возврат выполнен';
+                $refund = $service->refundViaApi($order, $payment, (float) $data['amount'], $user->id, $data['reason'] ?? null, $kind);
+                $message = $refund->isPending()
+                    ? 'Возврат отправлен в банк и ждёт подтверждения (по СБП это может занять несколько часов). Статус обновится сам; если банк откажет, появится задача.'
+                    : 'Возврат выполнен';
             }
         } catch (\DomainException $e) {
             return $this->errorResponse($e->getMessage(), 422, [
@@ -772,6 +798,7 @@ class OrderController extends Controller
         return $this->successResponse($message, [
             'payment_balance' => app(\App\Services\Order\OrderPaymentBalance::class)->forOrder($order),
             'refundable_payments' => $service->refundablePayments($order),
+            'refund_status' => isset($refund) ? $refund->status : \App\Models\PaymentRefund::STATUS_COMPLETED,
         ]);
     }
 

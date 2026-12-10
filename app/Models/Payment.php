@@ -96,13 +96,25 @@ class Payment extends Model
         return $this->hasMany(PaymentRefund::class);
     }
 
-    /** Сколько денег по платежу уже вернули (сумма записей возврата). */
+    /** Сколько денег по платежу уже вернули: только подтверждённые возвраты. */
     public function refundedAmount(): float
     {
-        return round((float) $this->refunds()->sum('amount'), 2);
+        return round((float) $this->refunds()->where('status', PaymentRefund::STATUS_COMPLETED)->sum('amount'), 2);
     }
 
-    /** Сколько ещё можно вернуть: сумма платежа минус уже возвращённое. */
+    /** Сколько отправлено в банк и ещё не подтверждено. */
+    public function pendingRefundAmount(): float
+    {
+        return round((float) $this->refunds()->where('status', PaymentRefund::STATUS_PENDING)->sum('amount'), 2);
+    }
+
+    /** Вернулась вся сумма платежа (подтверждёнными возвратами). */
+    public function isFullyRefunded(): bool
+    {
+        return round((float) $this->amount - $this->refundedAmount(), 2) <= 0.004;
+    }
+
+    /** Сколько ещё можно вернуть: сумма платежа минус вернувшееся и минус то, что банк ещё обрабатывает. */
     public function refundableAmount(): float
     {
         // «Возвращён» означает, что вернулась вся сумма (так помечали платежи и до учёта частичных возвратов).
@@ -110,7 +122,7 @@ class Payment extends Model
             return 0.0;
         }
 
-        return max(0.0, round((float) $this->amount - $this->refundedAmount(), 2));
+        return max(0.0, round((float) $this->amount - $this->refundedAmount() - $this->pendingRefundAmount(), 2));
     }
 
     public function isTopup(): bool

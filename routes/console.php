@@ -85,6 +85,12 @@ Schedule::job(new PollCdekDeliveryStatusesJob())
     ->everyTenMinutes()
     ->withoutOverlapping();
 
+// Возвраты CloudPayments, которые банк ещё не подтвердил (СБП асинхронный): итог берём у CloudPayments, клиент получает
+// сообщение только после подтверждения, а отказ банка попадает менеджерам. Пока таких возвратов нет, запросов нет.
+Schedule::command('cloudpayments:sync-refunds')
+    ->everyTwoMinutes()
+    ->withoutOverlapping(10);
+
 // Принятые в отделении партии Почты России: трек в заказ и «Отгружен». Пока открытых партий нет, запросов к Почте нет.
 Schedule::command('pochta:sync-batches')
     ->everyTenMinutes()

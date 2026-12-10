@@ -33,8 +33,12 @@ class OrderPaymentBalance
      *     net_paid: float,
      *     balance: float|null,
      *     state: string,
-     *     outside_system: bool
+     *     outside_system: bool,
+     *     refund_pending: float,
+     *     refund_declined: array|null
      * }
+     *   «Возвращено» — только подтверждённые возвраты. refund_pending — отправлено в банк и ещё не подтверждено,
+     *   refund_declined — последний отказ банка, который ещё не перекрыт новой попыткой.
      *   balance > 0 — клиенту доплатить, balance < 0 — клиенту вернуть, 0 — расчёты сошлись, null — оплаты не было.
      *   state: none | settled | to_pay | to_refund.
      */
@@ -48,6 +52,8 @@ class OrderPaymentBalance
             ->get(['id', 'amount', 'status']);
 
         $outside = false;
+        $pending = 0.0;
+        $declined = null;
         if ($payments->isEmpty()) {
             if ($order->payment_status !== PaymentStatus::PAID) {
                 return $this->result($total, 0.0, 0.0, null, false, 0.0);
@@ -59,8 +65,10 @@ class OrderPaymentBalance
             $compensated = 0.0;
         } else {
             $paid = round((float) $payments->sum('amount'), 2);
+            // В «Расчёты» идут только подтверждённые возвраты: ответ «принято» от банка деньгами ещё не является.
             $rows = PaymentRefund::query()
                 ->whereIn('payment_id', $payments->pluck('id'))
+                ->where('status', PaymentRefund::STATUS_COMPLETED)
                 ->selectRaw('payment_id, kind, SUM(amount) as total')
                 ->groupBy('payment_id', 'kind')
                 ->get();
@@ -82,11 +90,16 @@ class OrderPaymentBalance
             }
             $refunded = round($refunded, 2);
             $compensated = round($compensated, 2);
+            $pending = round((float) PaymentRefund::query()
+                ->whereIn('payment_id', $payments->pluck('id'))
+                ->where('status', PaymentRefund::STATUS_PENDING)
+                ->sum('amount'), 2);
+            $declined = $this->lastDeclined($payments);
         }
 
         // Отменённый и возвращённый заказ: итог уже не про клиента, «к доплате» тут было бы ложным.
         if ($this->isClosedWithRefund($order)) {
-            return $this->result($total, $paid, $refunded, null, $outside, $compensated);
+            return $this->result($total, $paid, $refunded, null, $outside, $compensated, $pending, $declined);
         }
 
         // Компенсация клиенту в расчёт долга не входит: сумма заказа осталась прежней, клиент ничего не должен.
@@ -95,7 +108,41 @@ class OrderPaymentBalance
             $balance = 0.0;
         }
 
-        return $this->result($total, $paid, $refunded, $balance, $outside, $compensated);
+        return $this->result($total, $paid, $refunded, $balance, $outside, $compensated, $pending, $declined);
+    }
+
+    /**
+     * Последний отказ банка по возврату, после которого новой попытки не было. По нему менеджер видит,
+     * что деньги клиенту не вернулись; retry_available — платёж снова можно возвращать.
+     *
+     * @param  \Illuminate\Support\Collection<int, Payment>  $payments
+     * @return array{amount: float, reason: ?string, at: ?string, payment_id: int, retry_available: bool}|null
+     */
+    private function lastDeclined($payments): ?array
+    {
+        $declined = PaymentRefund::query()
+            ->whereIn('payment_id', $payments->pluck('id'))
+            ->where('status', PaymentRefund::STATUS_DECLINED)
+            ->orderByDesc('id')
+            ->get()
+            ->first(fn (PaymentRefund $row) => ! PaymentRefund::query()
+                ->where('payment_id', $row->payment_id)
+                ->where('id', '>', $row->id)
+                ->whereIn('status', [PaymentRefund::STATUS_PENDING, PaymentRefund::STATUS_COMPLETED])
+                ->exists());
+        if (! $declined) {
+            return null;
+        }
+
+        $payment = $payments->firstWhere('id', $declined->payment_id);
+
+        return [
+            'amount' => round((float) $declined->amount, 2),
+            'reason' => $declined->failure_reason,
+            'at' => $declined->status_checked_at?->toIso8601String(),
+            'payment_id' => (int) $declined->payment_id,
+            'retry_available' => $payment && $payment->refundableAmount() > 0,
+        ];
     }
 
     /** Остаток к доплате (0, если доплачивать нечего). */
@@ -120,7 +167,7 @@ class OrderPaymentBalance
             || in_array($order->status, [OrderStatus::CANCELLED, OrderStatus::RETURN_PAYMENT], true);
     }
 
-    private function result(float $total, float $paid, float $refunded, ?float $balance, bool $outside, float $compensated = 0.0): array
+    private function result(float $total, float $paid, float $refunded, ?float $balance, bool $outside, float $compensated = 0.0, float $pending = 0.0, ?array $declined = null): array
     {
         $state = match (true) {
             $balance === null => 'none',
@@ -138,6 +185,8 @@ class OrderPaymentBalance
             'balance' => $balance,
             'state' => $state,
             'outside_system' => $outside,
+            'refund_pending' => round($pending, 2),
+            'refund_declined' => $declined,
         ];
     }
 }

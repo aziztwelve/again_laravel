@@ -77,6 +77,13 @@ class CloudPaymentProvider extends AbstractPaymentProvider
         return $response['Success'] ? Payment::STATUS_COMPLETED : Payment::STATUS_FAILED;
     }
 
+    /**
+     * Возврат через API. Ответ «принято» итогом не считается: у СБП возврат асинхронный и банк может отказать позже
+     * (заказ 40698, 2026-12-04), а у карт в ответе тоже стоит «Created». Поэтому запись создаётся «в обработке», сразу
+     * проверяется у CloudPayments, а то, что ещё не подтвердилось, добивает расписание (cloudpayments:sync-refunds).
+     *
+     * @return bool false — CloudPayments или банк отказали; запись об отказе остаётся с причиной
+     */
     public function refundPayment(Payment $payment, ?float $amount = null): bool
     {
         // Без суммы возвращаем всё, что ещё не возвращено. Частичный возврат оставляет платёж «Оплачен».
@@ -97,7 +104,8 @@ class CloudPaymentProvider extends AbstractPaymentProvider
                     $this->config['public_id'] . ':' . $this->config['api_secret']
                 ),
                 // Повтор того же запроса (обрыв связи, двойной клик) CloudPayments не исполнит второй раз.
-                'X-Request-ID' => 'refund-' . $payment->id . '-' . (int) round($payment->refundedAmount() * 100) . '-' . (int) round($amount * 100),
+                // Номер попытки — число записей возврата по платежу: после отказа банка новая попытка получает новый ключ.
+                'X-Request-ID' => 'refund-' . $payment->id . '-' . $payment->refunds()->count() . '-' . (int) round($amount * 100),
             ]
         );
 
@@ -105,17 +113,60 @@ class CloudPaymentProvider extends AbstractPaymentProvider
             return false;
         }
 
+        $service = app(PaymentRefundService::class);
         $refundTransactionId = data_get($response, 'Model.TransactionId');
-        app(PaymentRefundService::class)->record(
+
+        // Без номера транзакции возврата проверять нечего: записываем как раньше.
+        if (! $refundTransactionId) {
+            $service->record($payment, $amount, PaymentRefund::SOURCE_API, null, null, null, ['refund' => $response]);
+
+            return true;
+        }
+
+        $refund = $service->record(
             $payment,
             $amount,
             PaymentRefund::SOURCE_API,
-            $refundTransactionId ? 'cp-' . $refundTransactionId : null,
+            'cp-' . $refundTransactionId,
             null,
             null,
-            ['refund' => $response]
+            ['refund' => $response],
+            PaymentRefund::STATUS_PENDING
         );
 
-        return true;
+        // Менеджер ждёт ответа на экране: отказ, пришедший сразу, ему покажем сразу, без задачи.
+        return $service->syncRefund($refund, false) !== PaymentRefund::STATUS_DECLINED;
+    }
+
+    /**
+     * Итог возврата у CloudPayments по номеру транзакции возврата.
+     * Для отклонённого возврата `Success` в ответе false, но `Model` есть, поэтому судим по Model.Status.
+     *
+     * @return array{status: string, reason: ?string} completed | declined | pending | unknown
+     */
+    public function refundStatus(string|int $transactionId): array
+    {
+        $response = $this->makeRequest(
+            'post',
+            $this->config['api_url'] . '/payments/get',
+            ['TransactionId' => (int) $transactionId],
+            ['Authorization' => 'Basic ' . base64_encode($this->config['public_id'] . ':' . $this->config['api_secret'])]
+        );
+
+        $model = (array) ($response['Model'] ?? []);
+        if ($model === [] || ! isset($model['Status'])) {
+            return ['status' => 'unknown', 'reason' => $response['Message'] ?? null];
+        }
+
+        $reason = trim(($model['CardHolderMessage'] ?? '') . (filled($model['Reason'] ?? null) ? ' (' . $model['Reason'] . ')' : ''));
+
+        return [
+            'status' => match ((string) $model['Status']) {
+                'Completed' => 'completed',
+                'Declined', 'Cancelled' => 'declined',
+                default => 'pending',
+            },
+            'reason' => $reason !== '' ? $reason : null,
+        ];
     }
 }
