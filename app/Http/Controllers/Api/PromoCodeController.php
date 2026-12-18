@@ -97,6 +97,7 @@ class PromoCodeController extends Controller
             'is_unlimited' => 'sometimes|boolean',
 
             'max_uses' => 'nullable|integer|min:1',
+            'min_order_amount' => 'nullable|numeric|min:0|max:99999999',
             'is_active' => 'boolean',
             'customer_type' => 'nullable|in:authorized,guest,all,hidden',
             'client_ids' => [
@@ -191,6 +192,7 @@ class PromoCodeController extends Controller
 
             'is_unlimited' => 'sometimes|boolean',
             'max_uses' => 'nullable|integer|min:1',
+            'min_order_amount' => 'nullable|numeric|min:0|max:99999999',
             'is_active' => 'boolean',
             'customer_type' => 'nullable|in:authorized,guest,all,hidden',
             'client_ids' => [
@@ -231,6 +233,13 @@ class PromoCodeController extends Controller
         }
 
         $validated = $this->alignAppliesToAllProducts($validated, $promoCode->type, $promoCode->products()->exists());
+
+        // Форма админки всегда присылает template_type (birthday/regular) и не знает про «red_envelope»: без этой
+        // защиты первая же правка сертификата «Красного конверта» превратила бы его в обычный промокод и сняла бы
+        // проверку «только привязанным клиентам».
+        if ($promoCode->isRedEnvelope()) {
+            unset($validated['template_type']);
+        }
 
         $promoCode->update($validated);
 
@@ -502,6 +511,8 @@ class PromoCodeController extends Controller
             'is_unlimited.boolean' => 'Поле бессрочного промокода должно быть да или нет.',
             'max_uses.integer' => 'Максимальное количество использований должно быть целым числом.',
             'max_uses.min' => 'Максимальное количество использований должно быть не меньше 1.',
+            'min_order_amount.numeric' => 'Минимальная сумма заказа должна быть числом.',
+            'min_order_amount.min' => 'Минимальная сумма заказа не может быть отрицательной.',
             'is_active.boolean' => 'Поле активности должно быть да или нет.',
             'customer_type.in' => 'Некорректная аудитория промокода.',
             'client_ids.array' => 'Клиенты должны быть массивом.',
@@ -531,6 +542,7 @@ class PromoCodeController extends Controller
             'expires_at' => 'дата окончания',
             'is_unlimited' => 'бессрочный промокод',
             'max_uses' => 'максимальное количество использований',
+            'min_order_amount' => 'минимальная сумма заказа',
             'is_active' => 'активность',
             'customer_type' => 'аудитория',
             'client_ids' => 'клиенты',

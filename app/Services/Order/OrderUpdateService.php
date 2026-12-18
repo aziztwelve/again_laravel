@@ -1108,6 +1108,27 @@ class OrderUpdateService
 
         $promoCode = $validation['promo_code'];
 
+        // Минимальная сумма заказа промокода («Красный конверт»: сертификат от 3 000 ₽). Позиции ещё несут цену
+        // со старым промокодом (если он был), поэтому его скидку возвращаем в сумму. Не набирается — не применяем.
+        $minimum = $this->promoValidationService->checkMinimumOrderAmount($promoCode, $this->orderItemsAmountBeforePromo($order));
+        if (! $minimum['success']) {
+            Log::info('OrderUpdate: promo code minimum order amount not met', [
+                'order_id' => $order->id,
+                'code' => $newCode,
+                'required' => $minimum['required_amount'],
+                'current' => $minimum['current_amount'],
+            ]);
+            $order->save();
+            $this->resolveDiscountService()->recalculate($order->fresh());
+            try {
+                $this->historyService->logNote($order, 'Промокод '.$newCode.' не применён. '.$minimum['message']);
+            } catch (\Throwable $exception) {
+                Log::warning('OrderUpdate: could not log the promo code note', ['order_id' => $order->id, 'error' => $exception->getMessage()]);
+            }
+
+            return;
+        }
+
         // Привязываем промокод и фиксируем usage / times_used.
         // Сами цены позиций, total_items_discount, total_promo_discount, pivot
         // ручных скидок пересчитает OrderDiscountService::recalculate() ниже —
@@ -1141,6 +1162,25 @@ class OrderUpdateService
         $promoCode->usages()
             ->where('order_id', $order->id)
             ->update(['discount_amount' => round((float) $fresh->total_promo_discount, 2)]);
+    }
+
+    /**
+     * Товары заказа до промокода: цена × количество без подарочных позиций и позиций «Подарочный сертификат»
+     * плюс скидка действующего промокода (цены позиций уже её содержат).
+     */
+    private function orderItemsAmountBeforePromo(Order $order): float
+    {
+        $order->loadMissing('items.product');
+
+        $total = 0.0;
+        foreach ($order->items as $item) {
+            if ($item->is_gift || $item->product?->name === PromoCode::GIFT_CARD_PRODUCT_NAME) {
+                continue;
+            }
+            $total += (float) $item->price * (int) $item->quantity;
+        }
+
+        return round($total + (float) ($order->total_promo_discount ?? 0), 2);
     }
 
     /**

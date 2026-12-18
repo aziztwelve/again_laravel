@@ -28,6 +28,9 @@ class PromoCode extends Model
     /** Шаблон промокода акции «Красный конверт»: общий код, применять могут только привязанные клиенты. */
     public const TEMPLATE_RED_ENVELOPE = 'red_envelope';
 
+    /** Название товара «Подарочный сертификат»: в сумму «заказ от N ₽» не входит. */
+    public const GIFT_CARD_PRODUCT_NAME = 'Подарочный сертификат';
+
     // Константы для типов применения скидок
     const DISCOUNT_BEHAVIOR_REPLACE = 'replace'; // Заменяет скидку продукта
     const DISCOUNT_BEHAVIOR_STACK = 'stack';     // Добавляется поверх скидки
@@ -83,6 +86,30 @@ class PromoCode extends Model
             $now->gte($this->starts_at) &&
             $now->lte($this->expires_at) &&
             ($this->max_uses === null || $this->times_used < $this->max_uses);
+    }
+
+    /** Общий код акции «Красный конверт»: без привязки к клиенту не применяется никем. */
+    public function isRedEnvelope(): bool
+    {
+        return $this->template_type === self::TEMPLATE_RED_ENVELOPE;
+    }
+
+    /** Клиент привязан к промокоду (promo_code_client): так акция «Красный конверт» выдаёт сертификат. */
+    public function isLinkedToClient(?int $clientId): bool
+    {
+        return $clientId !== null && $this->clients()->where('client_id', $clientId)->exists();
+    }
+
+    /**
+     * Сколько рублей товаров не хватает до минимальной суммы заказа промокода (0 — условие выполнено или не задано).
+     *
+     * @param  float  $itemsAmount  товары заказа после товарных скидок, до этого промокода, без доставки
+     */
+    public function minOrderShortfall(float $itemsAmount): float
+    {
+        $min = (float) $this->min_order_amount;
+
+        return $min > 0 ? max(0.0, round($min - $itemsAmount, 2)) : 0.0;
     }
 
     public function isAvailableForCustomerType(?string $customerType): bool
@@ -176,6 +203,11 @@ class PromoCode extends Model
 
             if (! $this->isOpenToClientBySegments($clientId)) {
                 return false;
+            }
+
+            // Сертификат «Красного конверта» применяет только тот, кому его выдали.
+            if ($this->isRedEnvelope()) {
+                return $this->isLinkedToClient((int) $clientId);
             }
 
             // Если промокод привязан к конкретным клиентам

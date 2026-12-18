@@ -185,6 +185,20 @@ class PublicCheckoutController extends Controller
                 return $this->validationErrorResponse($itemsValidation['errors']);
             }
 
+            // Минимальная сумма заказа промокода («Красный конверт»: сертификат от 3 000 ₽). Считается по товарам
+            // после товарных скидок, до промокода, без доставки.
+            if ($promoCode && (float) $promoCode->min_order_amount > 0) {
+                $minimum = $this->promoValidationService->checkMinimumOrderAmount(
+                    $promoCode,
+                    $this->promoValidationService->itemsAmountBeforePromo($itemsValidation['validated_items'])
+                );
+                if (! $minimum['success']) {
+                    DB::rollBack();
+
+                    return $this->errorResponse($minimum['message'], 422, ['code' => $minimum['code'], 'details' => $minimum]);
+                }
+            }
+
             // Покупатель выбрал пункт выдачи СДЭК, но данные пришли без тарифа (витрина шлёт
             // только pvz_code) — раньше заказ сохранялся в формате Яндекса, и в админке
             // СДЭК «терял» пункт. Собираем данные СДЭК, тариф и город пункта считаем на сервере.

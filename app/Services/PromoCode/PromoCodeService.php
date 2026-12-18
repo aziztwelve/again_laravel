@@ -76,7 +76,7 @@ class PromoCodeService
 
         // Админ открыл предпросмотр без выбранного клиента: разрешаем только публичные купоны.
         if (!$client) {
-            if (!$promoCode->applies_to_all_clients) {
+            if ($promoCode->isRedEnvelope() || !$promoCode->applies_to_all_clients) {
                 return ['error' => response()->json([
                     'message' => 'Этот промокод доступен только конкретным клиентам — выберите клиента в заказе.',
                     'code' => 'PROMO_REQUIRES_CLIENT',
@@ -158,6 +158,20 @@ class PromoCodeService
         }
         $notApplicableWithPrices = $this->calculateProductsPrices($notApplicable, null, $customerType);
 
+        // Минимальная сумма заказа промокода (сертификат «Красного конверта» — от 3 000 ₽): считается по всей
+        // корзине, а не только по товарам, к которым применим код; цены — после товарных скидок, до промокода.
+        if ((float) $promoCode->min_order_amount > 0) {
+            $minimum = app(PromoCodeValidationService::class)->checkMinimumOrderAmount(
+                $promoCode,
+                $this->cartItemsAmount(
+                    array_merge($applicableWithPrices, $notApplicableWithPrices),
+                    (array) $request->get('quantities', [])
+                )
+            );
+            if (! $minimum['success']) {
+                return ['error' => response()->json($minimum, 400)];
+            }
+        }
 
 
         if (!empty($notApplicable)) {
@@ -260,6 +274,27 @@ class PromoCodeService
         }
 
         return $rows;
+    }
+
+    /**
+     * Сумма товаров корзины после товарных скидок, до промокода (позиции «Подарочный сертификат» не считаются).
+     *
+     * @param  array  $rows        строки calculateProductsPrices()
+     * @param  array  $quantities  quantities[productId][variantId|0] => количество (по умолчанию 1)
+     */
+    private function cartItemsAmount(array $rows, array $quantities): float
+    {
+        $total = 0.0;
+        foreach ($rows as $row) {
+            if (($row['name'] ?? null) === PromoCode::GIFT_CARD_PRODUCT_NAME) {
+                continue;
+            }
+            $variantKey = $row['variant_id'] ?: 0;
+            $qty = $quantities[$row['product_id']][$variantKey] ?? $quantities[$row['product_id']][(string) $variantKey] ?? 1;
+            $total += (float) $row['price_after_discount'] * max(1, (int) $qty);
+        }
+
+        return round($total, 2);
     }
 
     private function calculateProductsPrices(
@@ -420,6 +455,12 @@ class PromoCodeService
      */
     private function isAvailableForClient(PromoCode $promoCode, int $clientId): bool
     {
+        // Сертификат «Красного конверта»: только тому, кому его выдали. Без привязки (её создаёт выдача подарка)
+        // он не должен работать ни у кого, в том числе в предпросмотре менеджера.
+        if ($promoCode->isRedEnvelope()) {
+            return $promoCode->isLinkedToClient($clientId);
+        }
+
         if ($promoCode->applies_to_all_clients) {
             return true;
         }

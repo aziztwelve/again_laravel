@@ -236,6 +236,20 @@ class OrderController extends Controller
                 return $this->validationErrorResponse($itemsValidation['errors']);
             }
 
+            // Минимальная сумма заказа промокода («Красный конверт»: сертификат от 3 000 ₽). Считается по товарам
+            // после товарных скидок, до промокода, без доставки.
+            if ($promoCode && (float) $promoCode->min_order_amount > 0) {
+                $minimum = $this->promoValidationService->checkMinimumOrderAmount(
+                    $promoCode,
+                    $this->promoValidationService->itemsAmountBeforePromo($itemsValidation['validated_items'])
+                );
+                if (! $minimum['success']) {
+                    DB::rollBack();
+
+                    return $this->errorResponse($minimum['message'], 422, ['code' => $minimum['code'], 'details' => $minimum]);
+                }
+            }
+
             // 4.5. Ручной заказ СДЭК приходит без тарифа: считаем его на сервере,
             // иначе доставка получилась бы бесплатной из-за отсутствия цены.
             if (($validated['delivery_data']['provider'] ?? null) === 'cdek') {

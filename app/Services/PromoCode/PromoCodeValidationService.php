@@ -143,6 +143,27 @@ class PromoCodeValidationService
      */
     private function checkClientEligibility(PromoCode $promoCode, ?Client $client, bool $allowHidden = false): array
     {
+        // Сертификат «Красного конверта» — общий код: без привязки к клиенту (её создаёт выдача подарка) он не
+        // должен работать ни у кого, иначе до первой выдачи его мог бы применить любой авторизованный покупатель.
+        // Как и личные промокоды, менеджер добавляет его только заказу того клиента, кому он выдан (привязку клиента
+        // к промокоду можно создать в админке).
+        if ($promoCode->isRedEnvelope()) {
+            if ($client === null) {
+                return [
+                    'success' => false,
+                    'message' => 'Этот промокод доступен только зарегистрированным клиентам. Войдите в аккаунт, на почту которого пришёл сертификат.',
+                    'code' => 'PROMO_REQUIRES_AUTH',
+                ];
+            }
+            if (! $promoCode->isLinkedToClient($client->id)) {
+                return [
+                    'success' => false,
+                    'message' => 'Этот промокод недоступен для вашего аккаунта',
+                    'code' => 'PROMO_NOT_FOR_CLIENT',
+                ];
+            }
+        }
+
         $customerType = $client ? PromoCode::CUSTOMER_TYPE_AUTHORIZED : PromoCode::CUSTOMER_TYPE_GUEST;
         // Скрытый промокод не виден аудитории сайта, но менеджер может применить
         // его в заказе ($allowHidden — только для админских вызовов).
@@ -360,29 +381,62 @@ class PromoCodeValidationService
     }
 
     /**
-     * Проверить минимальную сумму заказа (если будет добавлено в модель)
+     * Проверить минимальную сумму заказа промокода (promo_codes.min_order_amount).
      *
      * @param PromoCode $promoCode Промокод
-     * @param float $orderTotal Сумма заказа
+     * @param float $itemsAmount Товары заказа после товарных скидок, до этого промокода, без доставки
      * @return array
      */
-    public function checkMinimumOrderAmount(PromoCode $promoCode, float $orderTotal): array
+    public function checkMinimumOrderAmount(PromoCode $promoCode, float $itemsAmount): array
     {
-        // Если в будущем добавится поле min_order_amount
-        if (isset($promoCode->min_order_amount) && $promoCode->min_order_amount > 0) {
-            if ($orderTotal < $promoCode->min_order_amount) {
-                return [
-                    'success' => false,
-                    'message' => "Минимальная сумма заказа для применения промокода: {$promoCode->min_order_amount} ₽",
-                    'code' => 'MIN_ORDER_AMOUNT_NOT_MET',
-                    'required_amount' => $promoCode->min_order_amount,
-                    'current_amount' => $orderTotal,
-                    'difference' => $promoCode->min_order_amount - $orderTotal,
-                ];
-            }
+        $shortfall = $promoCode->minOrderShortfall($itemsAmount);
+        if ($shortfall <= 0) {
+            return ['success' => true];
         }
 
-        return ['success' => true];
+        $required = (float) $promoCode->min_order_amount;
+
+        return [
+            'success' => false,
+            'message' => 'Промокод действует на заказ от '.self::money($required).': добавьте товаров ещё на '.self::money($shortfall),
+            'code' => 'MIN_ORDER_AMOUNT_NOT_MET',
+            'required_amount' => $required,
+            'current_amount' => round($itemsAmount, 2),
+            'difference' => $shortfall,
+        ];
+    }
+
+    /**
+     * Сумма товаров проверенных позиций заказа до промокода: цена после товарной скидки × количество,
+     * без позиций «Подарочный сертификат» (в «заказ от N ₽» они не входят).
+     *
+     * @param  array<int, array<string, mixed>>  $validatedItems  результат OrderValidationService::validateOrderItems()['validated_items']
+     */
+    public function itemsAmountBeforePromo(array $validatedItems): float
+    {
+        $giftCardIds = \App\Models\Product::query()
+            ->whereIn('id', collect($validatedItems)->pluck('product_id')->filter()->unique())
+            ->where('name', PromoCode::GIFT_CARD_PRODUCT_NAME)
+            ->pluck('id')
+            ->all();
+
+        $total = 0.0;
+        foreach ($validatedItems as $item) {
+            if (in_array($item['product_id'] ?? null, $giftCardIds, true)) {
+                continue;
+            }
+            $total += (float) ($item['price_after_discount'] ?? $item['final_price'] ?? 0) * (int) ($item['quantity'] ?? 1);
+        }
+
+        return round($total, 2);
+    }
+
+    /** «3 000 ₽» */
+    private static function money(float $amount): string
+    {
+        $decimals = abs($amount - round($amount)) < 0.005 ? 0 : 2;
+
+        return number_format($amount, $decimals, ',', ' ').' ₽';
     }
 
     /**
