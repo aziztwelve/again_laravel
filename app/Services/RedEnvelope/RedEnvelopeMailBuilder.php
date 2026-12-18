@@ -104,7 +104,7 @@ class RedEnvelopeMailBuilder
 
         return [
             'subject' => $subject,
-            'html' => view('emails.shell', ['title' => $subject, 'body' => $content])->render(),
+            'html' => view('emails.shell', ['title' => $subject, 'body' => $content, 'unsubscribe' => false])->render(),
             'message' => OrderMessageText::plain($blocks),
         ];
     }

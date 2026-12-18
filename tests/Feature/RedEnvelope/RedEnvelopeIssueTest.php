@@ -19,6 +19,7 @@ use App\Models\UserProfile;
 use App\Services\Notifications\Jobs\SendNotificationJob;
 use App\Services\RedEnvelope\RedEnvelopeIssueService;
 use App\Services\RedEnvelope\RedEnvelopeNotificationService;
+use App\Support\EmailBranding;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\Bus;
@@ -367,6 +368,25 @@ class RedEnvelopeIssueTest extends TestCase
         $this->assertStringNotContainsString('{name}', $html);
         $this->assertStringContainsString('Чтобы применить промокод, войди в личный кабинет по этой почте.', $html);
         $this->assertSame($envelope->gifts->first()->promoCode->code, $issue->gift->promoCode->code);
+    }
+
+    public function test_the_gift_email_keeps_the_footer_but_has_no_unsubscribe_note(): void
+    {
+        $this->envelope([[500, 1]]);
+        $order = $this->order($this->client());
+
+        $issue = $this->service(1)->issueForOrder($order);
+        app(RedEnvelopeNotificationService::class)->sendGift($issue);
+
+        $job = Bus::dispatched(SendNotificationJob::class)->first();
+        $html = (new \ReflectionClass($job))->getProperty('data')->getValue($job)['html'];
+        // Подвал на месте: сайт, описание, соцсети.
+        $this->assertStringContainsString('Умное бельё и косметика', $html);
+        $this->assertStringContainsString('vk.com/again8ru', $html);
+        // Это служебное письмо, сноски про отписку от рекламы в нём нет.
+        $this->assertStringNotContainsString('рекламные письма', $html);
+        $this->assertStringNotContainsString('отписаться', $html);
+        $this->assertStringNotContainsString(EmailBranding::UNSUBSCRIBE_PLACEHOLDER, $html);
     }
 
     public function test_paying_an_order_queues_the_issue_job(): void
