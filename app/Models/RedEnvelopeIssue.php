@@ -23,6 +23,9 @@ class RedEnvelopeIssue extends Model
         'revoked_at',
         'revoke_reason',
         'keep',
+        'needs_review',
+        'review_note',
+        'linked_client_ids',
         'note',
     ];
 
@@ -30,6 +33,8 @@ class RedEnvelopeIssue extends Model
         'issued_at' => 'datetime',
         'revoked_at' => 'datetime',
         'keep' => 'boolean',
+        'needs_review' => 'boolean',
+        'linked_client_ids' => 'array',
     ];
 
     public function envelope(): BelongsTo

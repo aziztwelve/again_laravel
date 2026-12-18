@@ -25,7 +25,7 @@ class RedEnvelopeNotificationService
     public function sendGift(RedEnvelopeIssue $issue): bool
     {
         if ($issue->status === RedEnvelopeIssue::STATUS_NO_GIFT) {
-            $this->managerTask($issue, 'Красный конверт: подарки исчерпаны', 'Заказ подошёл под акцию, но подарков в конверте не осталось. Клиент участвует в розыгрыше без сертификата, ему нужно написать вручную.');
+            $this->createManagerTask($issue, 'Красный конверт: подарки исчерпаны', 'Заказ подошёл под акцию, но подарков в конверте не осталось. Клиент участвует в розыгрыше без сертификата, ему нужно написать вручную.');
 
             return false;
         }
@@ -36,7 +36,7 @@ class RedEnvelopeNotificationService
 
         $email = trim((string) $issue->email);
         if ($email === '') {
-            $this->managerTask($issue, 'Красный конверт: нет почты для письма', 'Подарок выдан и виден в личном кабинете, но письмо отправить некуда: в заказе нет почты. Свяжитесь с клиентом.');
+            $this->createManagerTask($issue, 'Красный конверт: нет почты для письма', 'Подарок выдан и виден в личном кабинете, но письмо отправить некуда: в заказе нет почты. Свяжитесь с клиентом.');
 
             return false;
         }
@@ -59,7 +59,7 @@ class RedEnvelopeNotificationService
     }
 
     /** Задача менеджерам по заказу. Сбой создания задачи не должен ломать выдачу. */
-    private function managerTask(RedEnvelopeIssue $issue, string $title, string $description): void
+    public function createManagerTask(RedEnvelopeIssue $issue, string $title, string $description): void
     {
         try {
             $status = TaskStatus::query()->where('slug', 'novyi')->first() ?? TaskStatus::query()->orderBy('order')->first();

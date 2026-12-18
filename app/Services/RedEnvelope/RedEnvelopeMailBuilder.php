@@ -2,7 +2,10 @@
 
 namespace App\Services\RedEnvelope;
 
+use App\Models\Client;
 use App\Models\PromoCode;
+use App\Models\RedEnvelope;
+use App\Models\RedEnvelopeGift;
 use App\Models\RedEnvelopeIssue;
 use App\Services\Notifications\OrderMessageText;
 use App\Support\EmailBranding;
@@ -30,13 +33,29 @@ class RedEnvelopeMailBuilder
     public function build(RedEnvelopeIssue $issue, ?string $nameOverride = null): array
     {
         $issue->loadMissing(['envelope', 'gift.promoCode', 'order.client.profile', 'order.address', 'client']);
-        $gift = $issue->gift;
-        $envelope = $issue->envelope;
+
+        return $this->buildFromParts(
+            $issue->envelope,
+            $issue->gift,
+            $nameOverride ?? $this->recipientName($issue),
+            $issue->order?->client ?? $issue->client,
+        );
+    }
+
+    /**
+     * Письмо из частей: боевая выдача и предпросмотр из админки (конверт и подарок могут быть не сохранены).
+     * $gift->promoCode должен быть загружен.
+     *
+     * @param  string  $name    имя в обращении, пусто — письмо без имени
+     * @param  Client|null  $client  клиент без входа в ЛК (verified_at пуст) получает подсказку про вход
+     * @return array{subject:string, html:string, message:string}
+     */
+    public function buildFromParts(RedEnvelope $envelope, RedEnvelopeGift $gift, string $name, ?Client $client): array
+    {
         $promo = $gift->promoCode;
-        $client = $issue->order?->client ?? $issue->client;
 
         $vars = [
-            'name' => $nameOverride ?? $this->recipientName($issue),
+            'name' => $name,
             'code' => (string) $promo->code,
             'amount' => $this->amount($promo),
         ];
@@ -59,7 +78,7 @@ class RedEnvelopeMailBuilder
         $content = view('emails.red-envelope-gift', [
             'preheader' => $preheader,
             'intro' => $intro,
-            'imageUrl' => $gift->email_image ? EmailBranding::asset($gift->email_image) : null,
+            'imageUrl' => $this->imageUrl($gift->email_image),
             'imageAlt' => "Сертификат {$vars['amount']}, промокод {$vars['code']}",
             'link' => $link,
             'code' => $vars['code'],
@@ -88,6 +107,25 @@ class RedEnvelopeMailBuilder
             'html' => view('emails.shell', ['title' => $subject, 'body' => $content])->render(),
             'message' => OrderMessageText::plain($blocks),
         ];
+    }
+
+    /**
+     * Картинка сертификата: имя файла из public/img/email витрины, загруженный в админке файл (storage/...)
+     * или готовая ссылка.
+     */
+    public function imageUrl(?string $image): ?string
+    {
+        if (! filled($image)) {
+            return null;
+        }
+        if (str_starts_with($image, 'http://') || str_starts_with($image, 'https://')) {
+            return $image;
+        }
+        if (str_starts_with($image, 'storage/')) {
+            return PublicUrl::to($image);
+        }
+
+        return EmailBranding::asset($image);
     }
 
     /** «С 1 по 31 января, на любой заказ от 3 000 ₽» */

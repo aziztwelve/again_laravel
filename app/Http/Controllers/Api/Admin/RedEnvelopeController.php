@@ -4,14 +4,18 @@ namespace App\Http\Controllers\Api\Admin;
 
 use App\Helpers\PaginationHelper;
 use App\Http\Controllers\Controller;
+use App\Models\Client;
 use App\Models\NotificationDispatch;
+use App\Models\PromoCode;
 use App\Models\RedEnvelope;
 use App\Models\RedEnvelopeGift;
 use App\Models\RedEnvelopeIssue;
 use App\Models\User;
+use App\Services\RedEnvelope\RedEnvelopeMailBuilder;
 use App\Services\RedEnvelope\RedEnvelopeNotificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use App\Support\PublicUrl;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
@@ -163,6 +167,8 @@ class RedEnvelopeController extends Controller
                         ? ($usedClients[$promoId] ?? collect())->contains('client_id', $issue->client_id)
                         : false,
                     'keep' => $issue->keep,
+                    'needs_review' => $issue->needs_review,
+                    'review_note' => $issue->review_note,
                     'note' => $issue->note,
                     'issued_at' => $issue->issued_at?->format('Y-m-d\TH:i:s'),
                     'revoked_at' => $issue->revoked_at?->format('Y-m-d\TH:i:s'),
@@ -171,6 +177,54 @@ class RedEnvelopeController extends Controller
             })->all(),
             'meta' => PaginationHelper::format($issues),
         ]);
+    }
+
+    /** Картинка сертификата для письма: POST /red-envelopes/email-images */
+    public function uploadEmailImage(Request $request): JsonResponse
+    {
+        $this->staffOnly($request);
+        $request->validate(
+            ['image' => 'required|image|mimes:jpeg,png,jpg|max:3072'],
+            ['image.required' => 'Выберите картинку.', 'image.image' => 'Файл должен быть картинкой.', 'image.mimes' => 'Подойдут jpg и png.', 'image.max' => 'Картинка не больше 3 МБ.']
+        );
+
+        $stored = $request->file('image')->store('red_envelope_emails', 'public');
+
+        return response()->json(['success' => true, 'path' => 'storage/'.$stored, 'url' => PublicUrl::to('storage/'.$stored)], 201);
+    }
+
+    /** Предпросмотр письма по ещё не сохранённым данным формы: POST /red-envelopes/preview-letter */
+    public function previewLetter(Request $request, RedEnvelopeMailBuilder $builder): JsonResponse
+    {
+        $this->staffOnly($request);
+        $data = $request->validate([
+            'promo_code_id' => ['required', 'integer', Rule::exists('promo_codes', 'id')->whereNull('deleted_at')],
+            'name' => 'nullable|string|max:100',
+            'guest' => 'nullable|boolean',
+            'email_link_url' => 'nullable|string|max:500',
+            'email_button_label' => 'nullable|string|max:100',
+            'email_prize_text' => 'nullable|string|max:2000',
+            'email_footnote' => 'nullable|string|max:2000',
+            'email_subject' => 'nullable|string|max:255',
+            'email_preheader' => 'nullable|string|max:255',
+            'email_intro' => 'nullable|string|max:2000',
+            'email_body' => 'nullable|string|max:4000',
+            'email_signoff' => 'nullable|string|max:255',
+            'email_image' => 'nullable|string|max:255',
+        ]);
+
+        $envelope = new RedEnvelope(collect($data)->only(['email_link_url', 'email_button_label', 'email_prize_text', 'email_footnote'])->all());
+        $gift = new RedEnvelopeGift(collect($data)->only(['email_subject', 'email_preheader', 'email_intro', 'email_body', 'email_signoff', 'email_image'])->all());
+        $gift->setRelation('promoCode', PromoCode::query()->findOrFail($data['promo_code_id']));
+
+        $letter = $builder->buildFromParts(
+            $envelope,
+            $gift,
+            (string) ($data['name'] ?? ''),
+            new Client(['verified_at' => ! empty($data['guest']) ? null : now()])
+        );
+
+        return response()->json(['success' => true, 'data' => ['subject' => $letter['subject'], 'html' => $letter['html']]]);
     }
 
     private function staffOnly(Request $request): void

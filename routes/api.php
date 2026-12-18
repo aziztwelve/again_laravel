@@ -51,6 +51,8 @@ use App\Http\Controllers\Api\Admin\Promotion\PromotionController;
 use App\Http\Controllers\Api\Admin\ReviewController;
 use App\Http\Controllers\Api\Admin\RoleController;
 use App\Http\Controllers\Api\Admin\RedEnvelopeController;
+use App\Http\Controllers\Api\Admin\RedEnvelopeIssueController;
+use App\Http\Controllers\Api\Admin\RedEnvelopeRaffleController;
 use App\Http\Controllers\Api\Admin\Segment\SegmentController;
 use App\Http\Controllers\Api\Admin\ShipmentController;
 use App\Http\Controllers\Api\Admin\SimpleProductController;
@@ -668,11 +670,23 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::prefix('red-envelopes')->name('red-envelopes.')->group(function () {
         Route::get('/', [RedEnvelopeController::class, 'index'])->name('index');
         Route::post('/', [RedEnvelopeController::class, 'store'])->name('store');
+        Route::post('/email-images', [RedEnvelopeController::class, 'uploadEmailImage'])->name('email-images');
+        Route::post('/preview-letter', [RedEnvelopeController::class, 'previewLetter'])->name('preview-letter');
         Route::get('/{redEnvelope}', [RedEnvelopeController::class, 'show'])->name('show');
         Route::put('/{redEnvelope}', [RedEnvelopeController::class, 'update'])->name('update');
         Route::delete('/{redEnvelope}', [RedEnvelopeController::class, 'destroy'])->name('destroy');
         Route::post('/{redEnvelope}/toggle-active', [RedEnvelopeController::class, 'toggleActive'])->name('toggle-active');
         Route::get('/{redEnvelope}/issues', [RedEnvelopeController::class, 'issues'])->name('issues');
+        Route::get('/{redEnvelope}/participants', [RedEnvelopeRaffleController::class, 'participants'])->name('participants');
+        Route::post('/{redEnvelope}/draw', [RedEnvelopeRaffleController::class, 'draw'])->name('draw');
+        Route::get('/{redEnvelope}/draws', [RedEnvelopeRaffleController::class, 'history'])->name('draws');
+    });
+
+    // Решения менеджера по сертификату и участие заказа в акции (карточка заказа).
+    Route::prefix('red-envelope-issues')->name('red-envelope-issues.')->group(function () {
+        Route::get('/by-order/{order}', [RedEnvelopeIssueController::class, 'forOrder'])->name('by-order');
+        Route::post('/{issue}/revoke', [RedEnvelopeIssueController::class, 'revoke'])->name('revoke');
+        Route::post('/{issue}/keep', [RedEnvelopeIssueController::class, 'keep'])->name('keep');
     });
 
     Route::prefix('/contact-requests')->group(function () {

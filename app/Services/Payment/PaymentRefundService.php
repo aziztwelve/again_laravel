@@ -152,6 +152,16 @@ class PaymentRefundService
     {
         $refund->update(['status' => PaymentRefund::STATUS_COMPLETED, 'failure_reason' => null, 'status_checked_at' => now()]);
 
+        // Акция «Красный конверт»: после возврата менеджер решает, оставить ли сертификат за этот заказ.
+        try {
+            $order = Order::query()->find($refund->order_id);
+            if ($order) {
+                app(\App\Services\RedEnvelope\RedEnvelopeRevokeService::class)->reviewOrder($order);
+            }
+        } catch (Throwable $exception) {
+            Log::warning('Красный конверт: не удалось проверить заказ после возврата', ['refund_id' => $refund->id, 'error' => $exception->getMessage()]);
+        }
+
         if ($lockedPayment->isFullyRefunded() && $lockedPayment->status !== Payment::STATUS_REFUNDED) {
             $lockedPayment->update(['status' => Payment::STATUS_REFUNDED]);
         }

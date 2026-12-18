@@ -159,15 +159,20 @@ class RedEnvelopeIssueService
         $gift->increment('drops_count');
 
         $notes = [];
+        $linkedIds = [];
         $client = $order->client;
-        if ($client && ! $this->linkClient($client, $gift->promo_code_id)) {
-            $notes[] = 'Этот код уже был у клиента';
+        if ($client) {
+            if ($this->linkClient($client, $gift->promo_code_id)) {
+                $linkedIds[] = $client->id;
+            } else {
+                $notes[] = 'Этот код уже был у клиента';
+            }
         }
         // Покупатель, найденный по телефону, мог войти в ЛК под другой почтой: привязываем и клиента с почтой заказа.
         if ($email !== '') {
             $byEmail = Client::query()->where('email', $email)->where('id', '!=', $order->client_id)->first();
-            if ($byEmail) {
-                $this->linkClient($byEmail, $gift->promo_code_id);
+            if ($byEmail && $this->linkClient($byEmail, $gift->promo_code_id)) {
+                $linkedIds[] = $byEmail->id;
             }
         }
         if ($email === '') {
@@ -181,6 +186,7 @@ class RedEnvelopeIssueService
             'red_envelope_gift_id' => $gift->id,
             'status' => RedEnvelopeIssue::STATUS_ISSUED,
             'email' => $email !== '' ? $email : null,
+            'linked_client_ids' => $linkedIds,
             'issued_at' => now(),
             'note' => $notes !== [] ? implode('. ', $notes) : null,
         ]);
