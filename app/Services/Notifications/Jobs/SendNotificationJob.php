@@ -10,6 +10,7 @@ use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Queue\Jobs\SyncJob;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Log;
 
@@ -17,13 +18,25 @@ class SendNotificationJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
+    /**
+     * Паузы (секунды) перед повторной отправкой письма, если почтовый сервер временно отказал (451 «try again later»).
+     * Отказы единичные: у 114 из 116 неудач за две недели рядом удавалась другая отправка, так что хватает минуты.
+     * Раньше письмо при отказе сразу помечалось failed и больше не отправлялось.
+     */
+    public const EMAIL_RETRY_DELAYS = [60, 300, 900, 3600];
+
+    /** Число попыток очереди. Задаётся только письмам: у остальных каналов поведение прежнее. */
+    public $tries;
+
     public function __construct(
         protected string $channel,
         protected string $recipientId,
         protected string $message,
         protected array $data = [],
     ) {
-        //
+        if ($channel === 'email') {
+            $this->tries = count(self::EMAIL_RETRY_DELAYS) + 1;
+        }
     }
 
     public function handle(
@@ -67,6 +80,9 @@ class SendNotificationJob implements ShouldQueue
                 Log::warning("SendNotificationJob: Failed to send via {$this->channel}", [
                     'recipient_id' => $this->recipientId,
                 ]);
+                if ($this->retryEmailLater()) {
+                    return;
+                }
                 $this->updateCartCommunication('failed');
                 $this->updateNotificationDispatch('failed');
             } else {
@@ -84,6 +100,34 @@ class SendNotificationJob implements ShouldQueue
             // Повторить попытку если не удалось
             $this->release(60); // через 1 минуту
         }
+    }
+
+    /**
+     * Письмо не ушло: откладываем новую попытку, пока не кончатся паузы из EMAIL_RETRY_DELAYS. Только для письма
+     * в настоящей очереди (при синхронном запуске отложить нечем, там прежнее поведение). Запись об отправке остаётся
+     * в очереди, и только после последней неудачи станет failed.
+     */
+    private function retryEmailLater(): bool
+    {
+        if ($this->channel !== 'email' || ! $this->job || $this->job instanceof SyncJob) {
+            return false;
+        }
+
+        $attempt = $this->attempts();
+        if ($attempt > count(self::EMAIL_RETRY_DELAYS)) {
+            return false;
+        }
+
+        $delay = self::EMAIL_RETRY_DELAYS[$attempt - 1];
+        Log::info('SendNotificationJob: email will be retried', [
+            'recipient_id' => $this->recipientId,
+            'attempt' => $attempt,
+            'retry_in_seconds' => $delay,
+        ]);
+        $this->updateNotificationDispatch('queued');
+        $this->release($delay);
+
+        return true;
     }
 
     public function failed(\Exception $exception): void

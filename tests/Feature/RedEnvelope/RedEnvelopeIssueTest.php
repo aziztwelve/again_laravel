@@ -459,7 +459,7 @@ class RedEnvelopeIssueTest extends TestCase
         $this->assertSame($issue->email, $reflection->getProperty('recipientId')->getValue($jobs->last()));
     }
 
-    public function test_a_fresh_queued_letter_is_left_alone_a_stuck_one_is_retried_and_a_sent_one_never(): void
+    public function test_a_queued_letter_is_left_alone_while_the_job_retries_a_stuck_one_is_resent_and_a_sent_one_never(): void
     {
         [, $dispatch] = $this->issueWithLetter();
 
@@ -467,8 +467,12 @@ class RedEnvelopeIssueTest extends TestCase
         $this->travel(10)->minutes();
         $this->assertSame(0, $this->retryLetters()['retried']);
 
-        // Застряло в очереди дольше 30 минут (и открылось окно 30 минут): отправляем заново.
+        // Задача отправки сама повторяет письмо до часа, поэтому через 31 минуту оно ещё не «застряло».
         $this->travel(21)->minutes();
+        $this->assertSame(0, $this->retryLetters()['retried']);
+
+        // Застряло в очереди дольше 90 минут (окно 30 минут уже открыто): отправляем заново.
+        $this->travel(60)->minutes();
         $this->assertSame(1, $this->retryLetters()['retried']);
 
         // Отправленное успешно больше не трогаем, как бы ни шло время.

@@ -31,8 +31,12 @@ class RedEnvelopeNotificationService
     /** Письма старше этого срока (7 суток) больше не трогаем. */
     private const RETRY_HORIZON_MINUTES = 7 * 24 * 60;
 
-    /** Отправка, застрявшая в очереди дольше этого, считается потерянной. */
-    private const STUCK_QUEUED_MINUTES = 30;
+    /**
+     * Отправка, застрявшая в очереди дольше этого, считается потерянной. Должно быть больше самой длинной паузы
+     * между повторами самой задачи отправки (последняя в SendNotificationJob::EMAIL_RETRY_DELAYS — час),
+     * иначе письмо, которое задача ещё повторяет, ушло бы второй раз.
+     */
+    private const STUCK_QUEUED_MINUTES = 90;
 
     public function __construct(
         private readonly RedEnvelopeMailBuilder $mailBuilder,
