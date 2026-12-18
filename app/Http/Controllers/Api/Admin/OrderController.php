@@ -359,6 +359,19 @@ class OrderController extends Controller
 
             DB::commit();
 
+            // Заказ, созданный менеджером уже оплаченным, событие OrderPaid не вызывает: наблюдатель реагирует
+            // только на смену статуса. Акция «Красный конверт» выдаёт подарок здесь.
+            try {
+                if ($order->fresh()?->isPaid()) {
+                    \App\Jobs\IssueRedEnvelopeGiftJob::dispatch((int) $order->id);
+                }
+            } catch (\Throwable $e) {
+                \Illuminate\Support\Facades\Log::error('Не удалось поставить выдачу подарка «Красный конверт» в очередь', [
+                    'order_id' => $order->id,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+
             // Выгружаем заказ в МойСклад сразу при создании (в т.ч. заказ,
             // созданный менеджером в админке), независимо от оплаты.
             \App\Jobs\SyncOrderToMoySkladJob::dispatch($order->id);

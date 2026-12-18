@@ -110,10 +110,20 @@ class PromoCodeClientController extends Controller
                 $q->where('expires_at', '>', now())
                     ->orWhereNull('expires_at');
             })
-            ->where(function ($q) {
-                // Проверка даты начала
+            ->where(function ($q) use ($clientId) {
+                // Проверка даты начала. Сертификат «Красного конверта» привязан к клиенту сразу после заказа, а начинает
+                // действовать позже (1 января): в ЛК его видно заранее, с пометкой «Действует с…».
                 $q->where('starts_at', '<=', now())
-                    ->orWhereNull('starts_at');
+                    ->orWhereNull('starts_at')
+                    ->orWhere(function ($upcoming) use ($clientId) {
+                        $upcoming->where('promo_codes.template_type', PromoCode::TEMPLATE_RED_ENVELOPE)
+                            ->whereExists(function ($issued) use ($clientId) {
+                                $issued->selectRaw('1')
+                                    ->from('promo_code_client')
+                                    ->whereColumn('promo_code_client.promo_code_id', 'promo_codes.id')
+                                    ->where('promo_code_client.client_id', $clientId);
+                            });
+                    });
             })
             ->where(function ($q) use ($clientId) {
                 $q->where('applies_to_all_clients', true)
@@ -171,8 +181,11 @@ class PromoCodeClientController extends Controller
                 'promo_codes.image',
                 'promo_codes.discount_amount',
                 'promo_codes.discount_type',
+                'promo_codes.starts_at',
                 'promo_codes.expires_at',
                 'promo_codes.max_uses',
+                'promo_codes.min_order_amount',
+                'promo_codes.template_type',
                 'promo_code_client.notified_at',
                 'promo_code_client.birthday_discount',
             ]);

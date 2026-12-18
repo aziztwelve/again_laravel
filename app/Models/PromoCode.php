@@ -25,6 +25,9 @@ class PromoCode extends Model
     public const CUSTOMER_TYPE_ALL = 'all';
     public const CUSTOMER_TYPE_HIDDEN = 'hidden';
 
+    /** Шаблон промокода акции «Красный конверт»: общий код, применять могут только привязанные клиенты. */
+    public const TEMPLATE_RED_ENVELOPE = 'red_envelope';
+
     // Константы для типов применения скидок
     const DISCOUNT_BEHAVIOR_REPLACE = 'replace'; // Заменяет скидку продукта
     const DISCOUNT_BEHAVIOR_STACK = 'stack';     // Добавляется поверх скидки
@@ -40,6 +43,7 @@ class PromoCode extends Model
         'starts_at',
         'expires_at',
         'max_uses',
+        'min_order_amount',
         'times_used',
         'is_active',
         'customer_type',
@@ -55,6 +59,7 @@ class PromoCode extends Model
         'is_active' => 'boolean',
         'discount_amount' => 'decimal:2',
         'max_uses' => 'integer',
+        'min_order_amount' => 'decimal:2',
         'times_used' => 'integer',
         'applies_to_all_products' => 'boolean',
         'applies_to_all_clients' => 'boolean',

@@ -39,6 +39,16 @@ class PromoCodeService
             return ['error' => response()->json(['message' => 'Промокод не найден или истёк'], 404)];
         }
 
+        // Дата начала: корзина проверяла только окончание, и сертификат, который начинает действовать позже,
+        // показывал скидку в корзине, а на оформлении получал отказ (чекаут начало проверяет).
+        if ($promoCode->starts_at && $promoCode->starts_at->isFuture()) {
+            return ['error' => response()->json([
+                'message' => 'Промокод начнёт действовать '.$promoCode->starts_at->format('d.m.Y'),
+                'code' => 'PROMO_NOT_STARTED',
+                'starts_at' => $promoCode->starts_at->format('Y-m-d H:i:s'),
+            ], 400)];
+        }
+
         $customerType = $client ? PromoCode::CUSTOMER_TYPE_AUTHORIZED : PromoCode::CUSTOMER_TYPE_GUEST;
         // Скрытые промокоды может применять только менеджер (пользователь админки),
         // покупатель сайта — нет.
