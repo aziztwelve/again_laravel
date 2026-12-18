@@ -5,6 +5,7 @@ namespace Tests\Feature\RedEnvelope;
 use App\Jobs\IssueRedEnvelopeGiftJob;
 use App\Jobs\SyncOrderToMoySkladJob;
 use App\Models\Client;
+use App\Models\NotificationDispatch;
 use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\Product;
@@ -17,12 +18,15 @@ use App\Models\TaskStatus;
 use App\Models\User;
 use App\Models\UserProfile;
 use App\Services\Notifications\Jobs\SendNotificationJob;
+use App\Services\Notifications\NotificationConversationMirrorService;
+use App\Services\Notifications\NotificationService;
 use App\Services\RedEnvelope\RedEnvelopeIssueService;
 use App\Services\RedEnvelope\RedEnvelopeNotificationService;
 use App\Support\EmailBranding;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Mail;
 use Tests\TestCase;
 
 /** Акция «Красный конверт»: выдача подарка за оплаченный заказ. См. docs/tasks/red-envelope.md. */
@@ -387,6 +391,152 @@ class RedEnvelopeIssueTest extends TestCase
         $this->assertStringNotContainsString('рекламные письма', $html);
         $this->assertStringNotContainsString('отписаться', $html);
         $this->assertStringNotContainsString(EmailBranding::UNSUBSCRIBE_PLACEHOLDER, $html);
+    }
+
+    /** Выдаёт подарок и отправляет письмо; возвращает запись журнала и запись об отправке. */
+    private function issueWithLetter(): array
+    {
+        $this->envelope([[500, 1]]);
+        $order = $this->order($this->client());
+        $issue = $this->service(1)->issueForOrder($order);
+        app(RedEnvelopeNotificationService::class)->sendGift($issue);
+        $dispatch = NotificationDispatch::query()->where('event_key', 'red_envelope')->where('entity_id', $issue->id)->firstOrFail();
+
+        return [$issue, $dispatch];
+    }
+
+    /** Меняет статус отправки напрямую в базе (как это делает SendNotificationJob), не опираясь на устаревший объект. */
+    private function markLetter(NotificationDispatch $dispatch, string $status): void
+    {
+        NotificationDispatch::query()->whereKey($dispatch->id)->update(['status' => $status]);
+    }
+
+    private function retryLetters(): array
+    {
+        return app(RedEnvelopeNotificationService::class)->retryFailedLetters();
+    }
+
+    public function test_a_failed_letter_is_retried_once_per_window_with_growing_pauses(): void
+    {
+        [, $dispatch] = $this->issueWithLetter();
+        $this->markLetter($dispatch, 'failed');
+        Bus::assertDispatchedTimes(SendNotificationJob::class, 1);
+
+        // Раньше чем через 5 минут повтора нет.
+        $this->travel(2)->minutes();
+        $this->assertSame(0, $this->retryLetters()['retried']);
+
+        // Через 5 минут: первая повторная отправка, запись снова в очереди.
+        $this->travel(4)->minutes();
+        $this->assertSame(1, $this->retryLetters()['retried']);
+        Bus::assertDispatchedTimes(SendNotificationJob::class, 2);
+        $this->assertSame('queued', $dispatch->fresh()->status);
+
+        // Опять не ушло: в том же окне больше не пробуем.
+        $this->markLetter($dispatch, 'failed');
+        $this->travel(5)->minutes();
+        $this->assertSame(0, $this->retryLetters()['retried']);
+
+        // Следующее окно: 30 минут от выдачи.
+        $this->travel(21)->minutes();
+        $this->assertSame(1, $this->retryLetters()['retried']);
+        Bus::assertDispatchedTimes(SendNotificationJob::class, 3);
+    }
+
+    public function test_the_retried_letter_carries_the_same_html_and_dispatch_id(): void
+    {
+        [$issue, $dispatch] = $this->issueWithLetter();
+        $this->markLetter($dispatch, 'failed');
+        $this->travel(6)->minutes();
+        $this->retryLetters();
+
+        $jobs = Bus::dispatched(SendNotificationJob::class);
+        $this->assertCount(2, $jobs);
+        $reflection = new \ReflectionClass($jobs->last());
+        $data = $reflection->getProperty('data')->getValue($jobs->last());
+        $this->assertSame($dispatch->id, $data['notification_dispatch_id']);
+        $this->assertStringContainsString($issue->gift->promoCode->code, $data['html']);
+        $this->assertSame($issue->email, $reflection->getProperty('recipientId')->getValue($jobs->last()));
+    }
+
+    public function test_a_fresh_queued_letter_is_left_alone_a_stuck_one_is_retried_and_a_sent_one_never(): void
+    {
+        [, $dispatch] = $this->issueWithLetter();
+
+        // Только что поставленное в очередь не трогаем, даже когда первое окно (5 минут) уже открылось.
+        $this->travel(10)->minutes();
+        $this->assertSame(0, $this->retryLetters()['retried']);
+
+        // Застряло в очереди дольше 30 минут (и открылось окно 30 минут): отправляем заново.
+        $this->travel(21)->minutes();
+        $this->assertSame(1, $this->retryLetters()['retried']);
+
+        // Отправленное успешно больше не трогаем, как бы ни шло время.
+        $this->markLetter($dispatch, 'sent');
+        $this->travel(500)->minutes();
+        $this->assertSame(0, $this->retryLetters()['retried']);
+    }
+
+    public function test_a_letter_lost_to_a_mail_server_error_is_delivered_by_the_retry(): void
+    {
+        [, $dispatch] = $this->issueWithLetter();
+        // Настоящие задача и канал отправки, почтовый сервер сначала отвечает 451.
+        $runLastJob = function (): void {
+            Bus::dispatched(SendNotificationJob::class)->last()
+                ->handle(app(NotificationService::class), app(NotificationConversationMirrorService::class));
+        };
+
+        Mail::shouldReceive('html')->once()->andThrow(new \RuntimeException('451 4.3.0 Try again later'));
+        $runLastJob();
+        $this->assertSame('failed', $dispatch->fresh()->status);
+
+        $this->travel(6)->minutes();
+        $this->assertSame(1, $this->retryLetters()['retried']);
+
+        Mail::shouldReceive('html')->once();
+        $runLastJob();
+        $this->assertSame('sent', $dispatch->fresh()->status);
+
+        // Дальше письмо не повторяется.
+        $this->travel(2000)->minutes();
+        $this->assertSame(0, $this->retryLetters()['retried']);
+    }
+
+    public function test_revoked_and_mailless_issues_are_not_retried(): void
+    {
+        [$issue, $dispatch] = $this->issueWithLetter();
+        $this->markLetter($dispatch, 'failed');
+        $issue->update(['status' => RedEnvelopeIssue::STATUS_REVOKED]);
+        $this->travel(10)->minutes();
+        $this->assertSame(0, $this->retryLetters()['retried']);
+
+        $issue->update(['status' => RedEnvelopeIssue::STATUS_ISSUED, 'email' => '']);
+        $this->assertSame(0, $this->retryLetters()['retried']);
+    }
+
+    public function test_after_the_last_retry_fails_a_single_manager_task_is_created(): void
+    {
+        $this->taskFixtures();
+        [$issue, $dispatch] = $this->issueWithLetter();
+        $this->markLetter($dispatch, 'failed');
+
+        // Последнее окно (24 часа): ещё одна попытка.
+        $this->travel(1441)->minutes();
+        $this->assertSame(1, $this->retryLetters()['retried']);
+        $this->markLetter($dispatch, 'failed');
+
+        // Сразу после неё задачи ещё нет, через час после последней попытки есть, и ровно одна.
+        $this->assertSame(0, $this->retryLetters()['tasks']);
+        $this->travel(61)->minutes();
+        $this->assertSame(1, $this->retryLetters()['tasks']);
+        $this->assertSame(0, $this->retryLetters()['tasks']);
+        $this->assertSame(0, $this->retryLetters()['retried']);
+        $this->assertSame(1, \App\Models\Task::query()->where('order_id', $issue->order_id)->where('title', 'Красный конверт: письмо не доставлено')->count());
+    }
+
+    public function test_the_retry_command_runs_and_reports_nothing_when_there_is_nothing_to_do(): void
+    {
+        $this->artisan('red-envelope:retry-letters')->assertExitCode(0);
     }
 
     public function test_paying_an_order_queues_the_issue_job(): void

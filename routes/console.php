@@ -71,6 +71,11 @@ Schedule::command('robokassa:reconcile')
     ->withoutOverlapping()
     ->runInBackground();
 
+// Письма «Красного конверта», которые не ушли из-за временного сбоя почты (451), отправляются ещё раз.
+Schedule::command('red-envelope:retry-letters')
+    ->everyFiveMinutes()
+    ->withoutOverlapping();
+
 Schedule::command('orders:cancel-unpaid')
     ->everyFiveMinutes()
     ->withoutOverlapping()
