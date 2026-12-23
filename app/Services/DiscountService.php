@@ -14,13 +14,10 @@ class DiscountService
 
     public function __construct()
     {
-        // Кэшируем активные скидки при создании сервиса
+        // Кэшируем активные скидки при создании сервиса. Начало действия здесь не проверяем: скидка, которая
+        // начнётся в ближайшую минуту, должна сработать вовремя (срок проверяется при применении).
         $this->activeDiscounts = Cache::remember('active_discounts', 60, function () {
             return Discount::where('is_active', true)
-                ->where(function ($query) {
-                    $query->whereNull('starts_at')
-                        ->orWhere('starts_at', '<=', now());
-                })
                 ->where(function ($query) {
                     $query->whereNull('ends_at')
                         ->orWhere('ends_at', '>=', now());
@@ -40,7 +37,8 @@ class DiscountService
         $applicableDiscounts = collect();
 
         foreach ($this->activeDiscounts as $discount) {
-            if (! $discount->isAvailableForCustomerType($customerType)) {
+            // Кэш живёт минуту: за это время скидка могла начаться или закончиться.
+            if (! $discount->isValid() || ! $discount->isAvailableForCustomerType($customerType)) {
                 continue;
             }
 

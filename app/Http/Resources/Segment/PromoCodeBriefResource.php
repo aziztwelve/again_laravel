@@ -21,7 +21,7 @@ class PromoCodeBriefResource extends JsonResource
             'discount_amount' => $this->discount_amount,
             'discount_type' => $this->discount_type,
             'discount_type_label' => $this->discount_type === 'percentage' ? '%' : '₽',
-            'expires_at' => $this->expires_at?->format('d.m.Y'),
+            'expires_at' => $this->expires_at?->format('d.m.Y H:i'),
             'is_active' => $this->is_active,
             'auto_apply' => $this->pivot?->auto_apply ?? true,
 

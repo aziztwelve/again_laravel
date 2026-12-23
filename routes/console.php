@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\Schedule;
 Artisan::command('discounts:check-validity', function () {
     $check_discount_validity = new CheckDiscountsValidity();
     $check_discount_validity->handle();
-})->purpose('Activate and deactivate discounts')->everyFiveMinutes();
+})->purpose('Activate and deactivate discounts')->everyMinute(); // у скидки есть время начала и окончания
 
 
 Schedule::command('email:sync')->everyFiveMinutes();

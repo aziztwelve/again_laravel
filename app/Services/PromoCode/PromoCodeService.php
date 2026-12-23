@@ -44,7 +44,8 @@ class PromoCodeService
         // показывал скидку в корзине, а на оформлении получал отказ (чекаут начало проверяет).
         if ($promoCode->starts_at && $promoCode->starts_at->isFuture()) {
             return ['error' => response()->json([
-                'message' => 'Промокод начнёт действовать '.$promoCode->starts_at->format('d.m.Y'),
+                'message' => 'Промокод начнёт действовать '.$promoCode->starts_at
+                    ->format($promoCode->starts_at->format('H:i') === '00:00' ? 'd.m.Y' : 'd.m.Y в H:i (МСК)'),
                 'code' => 'PROMO_NOT_STARTED',
                 'starts_at' => $promoCode->starts_at->format('Y-m-d H:i:s'),
             ], 400)];

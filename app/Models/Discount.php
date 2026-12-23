@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
@@ -57,6 +58,16 @@ class Discount extends Model
         return $this->is_active
             && (!$this->starts_at || $this->starts_at->isPast())
             && (!$this->ends_at || $this->ends_at->isFuture());
+    }
+
+    /** Скидки, которые действуют прямо сейчас: включены, уже начались и ещё не закончились. */
+    public function scopeActiveNow(Builder $query): void
+    {
+        $now = now();
+
+        $query->where('discounts.is_active', true)
+            ->where(fn ($q) => $q->whereNull('discounts.starts_at')->orWhere('discounts.starts_at', '<=', $now))
+            ->where(fn ($q) => $q->whereNull('discounts.ends_at')->orWhere('discounts.ends_at', '>=', $now));
     }
 
     public function categories()

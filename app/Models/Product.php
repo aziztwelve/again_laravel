@@ -345,11 +345,11 @@ class Product extends Model implements HasMedia
 
     public function discount()
     {
-        // Берём первую привязку к действующей (не удалённой и активной) скидке:
+        // Берём первую привязку к действующей (не удалённой, активной, в пределах срока) скидке:
         // привязки к удалённым скидкам остаются в discountables и раньше
         // «закрывали» собой рабочие скидки товара.
         return $this->discounts()
-            ->where('discounts.is_active', true)
+            ->activeNow()
             ->orderBy('discountables.id')
             ->first();
     }
@@ -362,7 +362,7 @@ class Product extends Model implements HasMedia
     public function getActiveDiscountAttribute()
     {
         return $this->discounts()
-            ->where('is_active', true)
+            ->activeNow()
             ->first();
     }
 

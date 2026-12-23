@@ -205,4 +205,79 @@ class InclusiveEndDateTest extends TestCase
         $this->assertSame('2031-05-10 17:00:00', $withTime->refresh()->expires_at->format('Y-m-d H:i:s'));
         $this->assertNull($unlimited->refresh()->expires_at);
     }
+
+    public function test_explicit_time_is_kept_including_midnight(): void
+    {
+        $this->assertSame('2026-09-20 18:45:00', $this->promoCode('2026-09-20T18:45:00')->expires_at->format('Y-m-d H:i:s'));
+
+        // Полночь без пояса — это время, выбранное в форме, а не «дата без времени».
+        $midnight = $this->promoCode('2026-09-20T00:00:00');
+        $this->assertSame('2026-09-20 00:00:00', $midnight->expires_at->format('Y-m-d H:i:s'));
+
+        // Сохранение формы без изменений присылает ровно то, что отдал сервер.
+        $midnight->update(['expires_at' => $midnight->toArray()['expires_at'], 'starts_at' => '2026-09-01T10:30:00']);
+        $midnight->refresh();
+        $this->assertSame('2026-09-20 00:00:00', $midnight->expires_at->format('Y-m-d H:i:s'));
+        $this->assertSame('2026-09-01T10:30:00', $midnight->toArray()['starts_at']);
+    }
+
+    public function test_promo_code_and_promotion_switch_at_the_chosen_minute(): void
+    {
+        $promo = $this->promoCode('2026-09-20T18:45:00');
+        $promo->update(['starts_at' => '2026-09-20T10:30:00']);
+        $promo->refresh();
+        $promotion = Promotion::create([
+            'name' => 'Акция '.uniqid(), 'starts_at' => '2026-09-20T10:30:00', 'ends_at' => '2026-09-20T18:45:00',
+            'min_purchase_amount' => 0, 'allow_promo_codes' => false, 'is_stackable' => false, 'is_active' => true, 'priority' => 0,
+        ])->refresh();
+
+        foreach (['10:29' => false, '10:31' => true, '18:44' => true, '18:46' => false] as $time => $works) {
+            $this->travelTo(\Carbon\Carbon::parse("2026-09-20 {$time}:00"));
+            $this->assertSame($works, app(PromoCodeValidationService::class)->validate($promo->code)['success'], "промокод {$time}");
+            $this->assertSame($works, $promotion->isActive(), "акция {$time}");
+        }
+    }
+
+    public function test_product_discount_switches_at_the_chosen_minute_without_the_scheduler(): void
+    {
+        $product = \App\Models\Product::create(['name' => 'Товар '.uniqid(), 'price' => 1000, 'is_active' => true]);
+        $variant = \App\Models\ProductVariant::create(['product_id' => $product->id, 'name' => 'M', 'price' => 1000, 'is_active' => true]);
+        $discount = Discount::create([
+            'name' => 'Скидка '.uniqid(), 'type' => 'percentage', 'value' => 10, 'is_active' => true, 'customer_type' => 'all',
+            'discount_type' => 'specific', 'starts_at' => '2026-09-20T10:30:00', 'ends_at' => '2026-09-20T18:45:00',
+        ]);
+        $discount->products()->attach($product->id);
+        $discount->productVariants()->attach($variant->id);
+
+        foreach (['10:29' => false, '10:31' => true, '18:44' => true, '18:46' => false] as $time => $works) {
+            $this->travelTo(\Carbon\Carbon::parse("2026-09-20 {$time}:00"));
+            foreach ([$product, $variant] as $model) {
+                $fresh = $model->fresh();
+                $this->assertSame($works, $fresh->discount() !== null, get_class($model)." {$time}");
+                app(\App\Services\Order\OrderValidationService::class)->applyDiscountToProduct($fresh, 'guest');
+                $this->assertEquals($works ? 900 : 1000, $fresh->price, get_class($model)." цена {$time}");
+            }
+        }
+    }
+
+    public function test_cached_discounts_respect_start_and_end_time(): void
+    {
+        $product = \App\Models\Product::create(['name' => 'Товар '.uniqid(), 'price' => 1000, 'is_active' => true]);
+        $discount = Discount::create([
+            'name' => 'Скидка '.uniqid(), 'type' => 'percentage', 'value' => 10, 'is_active' => true, 'customer_type' => 'all',
+            'discount_type' => 'specific', 'starts_at' => '2026-09-20T10:30:00', 'ends_at' => '2026-09-20T18:45:00',
+        ]);
+        $discount->products()->attach($product->id);
+
+        $this->travelTo(\Carbon\Carbon::parse('2026-09-20 10:29:50'));
+        \Illuminate\Support\Facades\Cache::forget('active_discounts');
+        $service = new \App\Services\DiscountService();
+        $ids = fn () => $service->calculateDiscounts($product->fresh())->pluck('id')->all();
+
+        $this->assertNotContains($discount->id, $ids());
+        $this->travelTo(\Carbon\Carbon::parse('2026-09-20 10:30:05'));
+        $this->assertContains($discount->id, $ids());
+        $this->travelTo(\Carbon\Carbon::parse('2026-09-20 18:45:05'));
+        $this->assertNotContains($discount->id, $ids());
+    }
 }
