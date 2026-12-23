@@ -82,6 +82,7 @@ class OrderViewController extends Controller
         // Пишем прямо в order, чтобы фронт получил их вместе с applied_discounts (ручные).
         $autoDiscounts = $this->orderDiscountService->getAutoDiscountsSummary($order);
         $order->setAttribute('auto_discounts', $autoDiscounts);
+        $order->setAttribute('tier_discounts', $this->orderDiscountService->getTierDiscountsSummary($order));
 
         // Дедупликация: если ручная скидка ID совпадает с auto-скидкой,
         // не показываем её отдельно (она уже учтена как auto и не стекается

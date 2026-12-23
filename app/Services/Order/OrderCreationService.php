@@ -474,7 +474,6 @@ class OrderCreationService
                 $subtotal = $finalPrice * $quantity;
                 $discountAmount = $item['discount_amount'] * $quantity;
                 $promoDiscount = $item['promo_discount'] * $quantity;
-                $totalItemDiscount = $discountAmount + $promoDiscount;
 
                 // Создаем позицию заказа
                 $orderItem = $order->items()->create([
@@ -486,7 +485,10 @@ class OrderCreationService
                         ?? (! empty($item['variant_id']) ? \App\Models\ProductVariant::query()->whereKey($item['variant_id'])->value('color_id') : null),
                     'quantity' => $quantity,
                     'price' => $finalPrice,
-                    'discount' => $totalItemDiscount,
+                    // Скидка за штуку: так её читают карточка заказа, страница заказа, чеки и пересчёт скидок.
+                    'discount' => round($item['discount_amount'] + $item['promo_discount'], 2),
+                    'tier_promotion_id' => $item['tier_promotion_id'] ?? null,
+                    'tier_discount_percent' => $item['tier_discount_percent'] ?? null,
                     //                'subtotal' => $subtotal,
                     //                'name' => $item['name'] ?? null,
                     //                'original_price' => $item['original_price'],
@@ -711,7 +713,7 @@ class OrderCreationService
             }
 
             // Отменяем акцию (если была применена)
-            if ($order->promotion_id) {
+            if ($order->promotion_id || \App\Models\PromotionUsage::where('order_id', $order->id)->exists()) {
                 $this->promotionService->cancelPromotionFromOrder($order);
             }
 

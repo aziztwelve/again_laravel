@@ -8,6 +8,8 @@ use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\PromoCode;
+use App\Models\Promotion;
+use App\Services\Promotion\TieredDiscountService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -45,6 +47,7 @@ class OrderDiscountService
     public function __construct(
         protected OrderUpdateService $orderUpdateService,
         protected OrderValidationService $orderValidationService,
+        protected TieredDiscountService $tieredDiscountService,
     ) {}
 
     /**
@@ -134,6 +137,43 @@ class OrderDiscountService
             $row['applied_amount'] = round($row['applied_amount'], 2);
             return $row;
         }, array_values($perDiscount));
+    }
+
+    /**
+     * Ступенчатые акции, по которым позиции получили скидку при оформлении, — для карточки заказа.
+     *
+     * @return array<int, array{id: int, name: string, percent: float, quantity: int, applied_amount: float}>
+     */
+    public function getTierDiscountsSummary(Order $order): array
+    {
+        $items = $order->items()->whereNotNull('tier_promotion_id')->where('is_gift', false)->get();
+        if ($items->isEmpty()) {
+            return [];
+        }
+
+        $names = Promotion::withTrashed()->whereIn('id', $items->pluck('tier_promotion_id')->unique())->pluck('name', 'id');
+        $customerType = $order->client_id
+            ? Discount::CUSTOMER_TYPE_AUTHORIZED
+            : Discount::CUSTOMER_TYPE_GUEST;
+
+        return $items->groupBy('tier_promotion_id')->map(function ($group, $promotionId) use ($order, $names, $customerType) {
+            $amount = $group->sum(function (OrderItem $item) use ($order, $customerType) {
+                $discountUnit = (float) ($item->discount ?? 0);
+                $original = (float) $item->price + $discountUnit;
+                $autoUnit = min($discountUnit, $this->autoDiscountPerUnit($item, $customerType));
+
+                return min($discountUnit - $autoUnit, $this->tieredDiscountService->snapshotUnitDiscount($order, $item, $original - $autoUnit))
+                    * (int) $item->quantity;
+            });
+
+            return [
+                'id' => (int) $promotionId,
+                'name' => (string) ($names[$promotionId] ?? 'Акция'),
+                'percent' => (float) $group->first()->tier_discount_percent,
+                'quantity' => (int) $group->sum('quantity'),
+                'applied_amount' => round($amount, 2),
+            ];
+        })->values()->all();
     }
 
     /**
@@ -728,6 +768,8 @@ class OrderDiscountService
             $original = (float) $item->price + $discountUnit;
 
             $autoUnit = min($discountUnit, $this->autoDiscountPerUnit($item, $customerType));
+            // Ступенчатая акция — тоже товарная скидка, а не часть промокода.
+            $autoUnit = min($discountUnit, $autoUnit + $this->tieredDiscountService->snapshotUnitDiscount($order, $item, $original - $autoUnit));
             $autoDiscountId = $autoDiscountByItem[$item->id] ?? null;
 
             $manualUnit = 0.0;

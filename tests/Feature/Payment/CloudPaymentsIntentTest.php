@@ -100,7 +100,8 @@ class CloudPaymentsIntentTest extends TestCase
         $response->assertOk()
             ->assertJsonPath('payment.amount', 400)
             ->assertJsonPath('payment.receipt.items.0.label', 'Тестовый товар для чека')
-            ->assertJsonPath('payment.receipt.items.0.price', 250)
+            // Скидка позиции хранится за штуку: 200 + 100.
+            ->assertJsonPath('payment.receipt.items.0.price', 300)
             ->assertJsonPath('payment.receipt.items.0.quantity', 2)
             ->assertJsonPath('payment.receipt.items.0.amount', 400)
             ->assertJsonPath('payment.receipt.items.0.vat', 5)

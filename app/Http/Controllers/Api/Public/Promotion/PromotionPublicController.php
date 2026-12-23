@@ -5,7 +5,9 @@ namespace App\Http\Controllers\Api\Public\Promotion;
 use App\Http\Controllers\Controller;
 use App\Models\Product;
 use App\Models\ProductVariant;
+use App\Services\Order\OrderValidationService;
 use App\Services\Promotion\PromotionService;
+use App\Services\Promotion\TieredDiscountService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
@@ -13,7 +15,9 @@ use Illuminate\Support\Facades\Validator;
 class PromotionPublicController extends Controller
 {
     public function __construct(
-        protected PromotionService $promotionService
+        protected PromotionService $promotionService,
+        protected TieredDiscountService $tieredDiscountService,
+        protected OrderValidationService $orderValidationService
     ) {}
 
     /**
@@ -30,6 +34,7 @@ class PromotionPublicController extends Controller
             'items.*.price' => 'required|numeric|min:0',
             'total' => 'required|numeric|min:0',
             'client_id' => 'nullable|integer|exists:clients,id',
+            'has_promo_code' => 'nullable|boolean',
         ]);
 
         if ($validator->fails()) {
@@ -76,7 +81,37 @@ class PromotionPublicController extends Controller
                     }),
                 ];
             }),
+            'tiered' => $this->tieredSummary(
+                $validated['items'],
+                $this->resolveClientId($request),
+                (bool) ($validated['has_promo_code'] ?? false)
+            ),
         ]);
+    }
+
+    /**
+     * Ступенчатые скидки корзины отдельно от подарочных акций: выбирать в них нечего, скидку считает сервер.
+     *
+     * @return array{promotions: array<int, array<string, mixed>>, discount_total: float}
+     */
+    private function tieredSummary(array $items, ?int $clientId, bool $hasPromoCode): array
+    {
+        $result = $this->tieredDiscountService->evaluate($items, $clientId, $hasPromoCode);
+        if ($result['lines'] === []) {
+            return ['promotions' => $result['promotions'], 'discount_total' => 0.0];
+        }
+
+        // Скидка в рублях — от цен каталога после скидок товара: цены из запроса могут уже содержать промокод.
+        $client = $clientId ? \App\Models\Client::find($clientId) : null;
+        $total = 0.0;
+        foreach ($result['lines'] as $index => $line) {
+            $priced = $this->orderValidationService->priceItemsForEstimate([$items[$index]], null, $client, false)[0] ?? null;
+            if ($priced) {
+                $total += TieredDiscountService::unitDiscount($priced['price'], $line['percent']) * $priced['quantity'];
+            }
+        }
+
+        return ['promotions' => $result['promotions'], 'discount_total' => round($total, 2)];
     }
 
     /**
@@ -85,6 +120,7 @@ class PromotionPublicController extends Controller
     public function index(Request $request): JsonResponse
     {
         $promotions = \App\Models\Promotion::availableForClient($this->resolveClientId($request))
+            ->where('type', \App\Models\Promotion::TYPE_GIFT)
             ->where('is_active', true)
             ->where(function ($query) {
                 $query->whereNull('starts_at')

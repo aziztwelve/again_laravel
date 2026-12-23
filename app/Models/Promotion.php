@@ -13,10 +13,19 @@ class Promotion extends Model
     use \App\Models\Concerns\NormalizesInclusiveEndDate;
     use \App\Models\Concerns\SerializesWallClockDates;
 
+    /** Подарок за покупку. */
+    public const TYPE_GIFT = 'gift';
+
+    /** Ступенчатая скидка: процент зависит от количества участвующих товаров. */
+    public const TYPE_TIERED_DISCOUNT = 'tiered_discount';
+
+    protected $attributes = ['type' => self::TYPE_GIFT];
+
     /** Поля, которые отдаются в JSON без часового пояса (см. SerializesWallClockDates). */
     protected array $wallClockDates = ['starts_at', 'ends_at'];
 
     protected $fillable = [
+        'type',
         'name',
         'description',
         'starts_at',
@@ -65,6 +74,26 @@ class Promotion extends Model
     public function isAvailableForClient(?int $clientId): bool
     {
         return static::whereKey($this->id)->availableForClient($clientId)->exists();
+    }
+
+    /** Активные акции: включены, даты подходят, лимит использований не исчерпан. */
+    public function scopeCurrentlyRunning($query)
+    {
+        return $query->where('is_active', true)
+            ->where(fn ($q) => $q->whereNull('starts_at')->orWhere('starts_at', '<=', now()))
+            ->where(fn ($q) => $q->whereNull('ends_at')->orWhere('ends_at', '>=', now()))
+            ->where(fn ($q) => $q->whereNull('max_uses')->orWhereColumn('times_used', '<', 'max_uses'));
+    }
+
+    public function isTieredDiscount(): bool
+    {
+        return $this->type === self::TYPE_TIERED_DISCOUNT;
+    }
+
+    /** Ступени скидки по возрастанию количества. */
+    public function tiers(): HasMany
+    {
+        return $this->hasMany(PromotionTier::class)->orderBy('min_quantity');
     }
 
     /** Товары-триггеры (на которые действует акция). */

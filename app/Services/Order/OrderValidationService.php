@@ -9,6 +9,7 @@ use App\Models\ProductVariant;
 use App\Models\PromoCode;
 use App\Models\Promotion;
 use App\Services\Promotion\PromotionService;
+use App\Services\Promotion\TieredDiscountService;
 use App\Traits\ProductsTrait;
 use Illuminate\Support\Facades\Log;
 
@@ -17,7 +18,8 @@ class OrderValidationService
     use ProductsTrait;
 
     public function __construct(
-        protected PromotionService $promotionService
+        protected PromotionService $promotionService,
+        protected TieredDiscountService $tieredDiscountService
     ) {}
 
     public function validateOrderItems(
@@ -50,9 +52,12 @@ class OrderValidationService
             }
         }
 
+        // Ступенчатая скидка зависит от количества товаров во всей корзине, поэтому считается до позиций.
+        $tierLines = $this->tieredDiscountService->evaluate($items, $client?->id, $promoCode !== null)['lines'];
+
         // Фиксированный промокод — скидка на весь заказ, а не на каждую позицию:
         // доли позиций считаем заранее по всей корзине.
-        $fixedPromoDiscounts = $promoCode ? $this->fixedPromoUnitDiscounts($items, $promoCode, $client) : [];
+        $fixedPromoDiscounts = $promoCode ? $this->fixedPromoUnitDiscounts($items, $promoCode, $client, $tierLines) : [];
 
         foreach ($items as $index => $item) {
             //            Log::info("Validating item #{$index}", [
@@ -62,7 +67,7 @@ class OrderValidationService
             //            ]);
 
             try {
-                $result = $this->validateSingleItem($item, $index, $promoCode, $client, $fixedPromoDiscounts[$index] ?? null);
+                $result = $this->validateSingleItem($item, $index, $promoCode, $client, $fixedPromoDiscounts[$index] ?? null, $tierLines[$index] ?? null);
 
                 if ($result['error']) {
                     Log::warning("Item #{$index} validation failed", $result['error']);
@@ -109,15 +114,20 @@ class OrderValidationService
      * игнорируются полностью — источником правды остаётся бэкенд.
      *
      * @param  array  $items  [['product_id'=>int,'product_variant_id'=>?int,'quantity'=>int], ...]
+     * @param  bool  $withTiers  учитывать ступенчатые акции; выключайте, если передана не вся корзина
      * @return array<int, array{product_id:int, quantity:int, price:float, is_gift:bool}>
      */
     public function priceItemsForEstimate(
         array $items,
         ?PromoCode $promoCode = null,
-        ?Client $client = null
+        ?Client $client = null,
+        bool $withTiers = true
     ): array {
         $priced = [];
-        $fixedPromoDiscounts = $promoCode ? $this->fixedPromoUnitDiscounts($items, $promoCode, $client) : [];
+        $tierLines = $withTiers
+            ? $this->tieredDiscountService->evaluate($items, $client?->id, $promoCode !== null)['lines']
+            : [];
+        $fixedPromoDiscounts = $promoCode ? $this->fixedPromoUnitDiscounts($items, $promoCode, $client, $tierLines) : [];
 
         foreach ($items as $index => $item) {
             $productId = (int) ($item['product_id'] ?? 0);
@@ -140,7 +150,8 @@ class OrderValidationService
                     $productId,
                     $variantId ? (int) $variantId : null,
                     $promoCode,
-                    $client
+                    $client,
+                    $tierLines[$index]['percent'] ?? 0.0
                 );
             } catch (\Exception $e) {
                 Log::warning('priceItemsForEstimate: failed to calculate price', [
@@ -172,7 +183,7 @@ class OrderValidationService
      *
      * @return array<int, float> индекс позиции => скидка на одну штуку (пусто для %-промокодов)
      */
-    private function fixedPromoUnitDiscounts(array $items, PromoCode $promoCode, ?Client $client): array
+    private function fixedPromoUnitDiscounts(array $items, PromoCode $promoCode, ?Client $client, array $tierLines = []): array
     {
         if ($promoCode->discount_type !== 'fixed') {
             return [];
@@ -199,7 +210,8 @@ class OrderValidationService
                     $productId,
                     $variantId ? (int) $variantId : null,
                     $promoCode,
-                    $client
+                    $client,
+                    $tierLines[$index]['percent'] ?? 0.0
                 );
             } catch (\Throwable $e) {
                 continue;
@@ -223,9 +235,11 @@ class OrderValidationService
         int $index,
         ?PromoCode $promoCode = null,
         ?Client $client = null,
-        ?float $fixedPromoUnitDiscount = null
+        ?float $fixedPromoUnitDiscount = null,
+        ?array $tierLine = null
     ): array
-    {        $productId = $item['product_id'];
+    {
+        $productId = $item['product_id'];
         $variantId = $item['product_variant_id'] ?? null;
         $frontendPrice = (float) $item['price'];
         $quantity = (int) $item['quantity'];
@@ -298,7 +312,7 @@ class OrderValidationService
         // 6. Расчет цен с учетом скидок и промокода
         //        Log::info("Step 6: Calculating prices");
         try {
-            $priceData = $this->calculateItemPrice($model, $productId, $variantId, $promoCode, $client);
+            $priceData = $this->calculateItemPrice($model, $productId, $variantId, $promoCode, $client, $tierLine['percent'] ?? 0.0);
             Log::info('Price calculated', $priceData);
         } catch (\Exception $e) {
             Log::error('Error calculating price', [
@@ -346,6 +360,10 @@ class OrderValidationService
                 'final_price' => $priceData['final_price'],
                 'discount_amount' => $priceData['discount_amount'],
                 'promo_discount' => $priceData['promo_discount'],
+                // Ступенчатая акция: уже входит в discount_amount, здесь — снимок для заказа.
+                'tier_promotion_id' => $priceData['tier_discount'] > 0 ? $tierLine['promotion_id'] : null,
+                'tier_discount_percent' => $priceData['tier_discount'] > 0 ? $tierLine['percent'] : null,
+                'tier_discount' => $priceData['tier_discount'],
                 'model' => $model,
                 'name' => $model->name,
             ],
@@ -515,7 +533,8 @@ class OrderValidationService
         int $productId,
         ?int $variantId,
         ?PromoCode $promoCode,
-        ?Client $client = null
+        ?Client $client = null,
+        float $tierPercent = 0.0
     ): array
     {
         Log::info('Calculating price', [
@@ -538,6 +557,12 @@ class OrderValidationService
                 'trace' => $e->getTraceAsString(),
             ]);
             throw $e;
+        }
+
+        // Ступенчатая акция — от цены после скидки товара; промокод ниже считается уже от этой цены.
+        $tierDiscount = TieredDiscountService::unitDiscount((float) $model->price, $tierPercent);
+        if ($tierDiscount > 0) {
+            $model->price = round((float) $model->price - $tierDiscount, 2);
         }
 
         $priceAfterDiscount = $model->price;
@@ -574,7 +599,8 @@ class OrderValidationService
             'discount_amount' => round($discountAmount, 2),
             'promo_discount' => round($promoDiscount, 2),
             'promo_applied' => $promoApplied,
-            'has_discount' => $model->discount_id !== null,
+            'has_discount' => $model->discount_id !== null || $tierDiscount > 0,
+            'tier_discount' => $tierDiscount,
         ];
     }
 

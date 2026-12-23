@@ -348,13 +348,13 @@ class CloudPaymentsController extends Controller
             ->map(function ($item) use ($defaultVat): array {
                 $quantity = max(1, (int) $item->quantity);
                 $amount = round((float) $item->price * $quantity, 2);
-                $lineDiscount = max(0, round((float) ($item->discount ?? 0), 2));
+                $unitDiscount = max(0, round((float) ($item->discount ?? 0), 2));
 
                 return [
                     'label' => Str::limit((string) ($item->product?->name ?? $item->legacy_name ?? 'Товар'), 128, ''),
-                    // price — исходная цена одной единицы, amount — итог по
+                    // price — исходная цена одной единицы (discount хранится за штуку), amount — итог по
                     // строке после скидки. Такой формат рекомендует CloudPayments.
-                    'price' => round(($amount + $lineDiscount) / $quantity, 2),
+                    'price' => round((float) $item->price + $unitDiscount, 2),
                     'quantity' => $quantity,
                     'amount' => $amount,
                     'vat' => $item->product?->receiptVat() ?? $defaultVat,

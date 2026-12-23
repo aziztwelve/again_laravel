@@ -20,6 +20,8 @@ class OrderItem extends Model
         'color_id',
         'is_gift',
         'promotion_id',
+        'tier_promotion_id',
+        'tier_discount_percent',
         'legacy_name',
         'legacy_sku',
         'purchase_price',
@@ -30,6 +32,7 @@ class OrderItem extends Model
         'price' => 'decimal:2',
         'discount' => 'decimal:2',
         'is_gift' => 'boolean',
+        'tier_discount_percent' => 'float',
         'purchase_price' => 'decimal:2',
     ];
 

@@ -16,7 +16,10 @@ class PromotionService
     public function findApplicablePromotions(array $cartItems, float $cartTotal, ?int $clientId = null): Collection
     {
         // Получаем активные акции
+        // Ступенчатые скидки считает TieredDiscountService: здесь только акции с подарком, иначе
+        // скидочная акция вытеснила бы подарочную и потребовала бы выбрать подарок.
         $activePromotions = Promotion::availableForClient($clientId)->where('is_active', true)
+            ->where('type', Promotion::TYPE_GIFT)
             ->where(function ($query) {
                 $query->whereNull('starts_at')
                     ->orWhere('starts_at', '<=', now());
@@ -301,6 +304,10 @@ class PromotionService
                 continue;
             }
 
+            if ($promotion->isTieredDiscount()) {
+                continue; // скидку по ступеням сервер считает сам, выбирать в ней нечего
+            }
+
             if (! $promotion->isActive()) {
                 Log::warning('Promotion is not active (multi)', ['promotion_id' => $promotionId]);
 
@@ -374,9 +381,12 @@ class PromotionService
             // ВАЖНО: возврат остатка на склад сюда НЕ добавляем — он уже делается
             // в OrderCreationService::cancelOrder() для всех позиций заказа, включая
             // подарочные. Дублирование привело бы к двойному инкременту stock_quantity.
-            $order->items()
-                ->where('is_gift', true)
-                ->delete();
+            // У заказа только со ступенчатой скидкой подарков акции нет, а подарок от магазина не трогаем.
+            if ($order->promotion_id) {
+                $order->items()
+                    ->where('is_gift', true)
+                    ->delete();
+            }
 
             // Сбрасываем «основную» акцию заказа (back-compat поле).
             if ($order->promotion_id) {

@@ -9,7 +9,9 @@ use App\Models\Promotion;
 use App\Services\Promotion\PromotionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
 
 class PromotionController extends Controller
 {
@@ -23,7 +25,7 @@ class PromotionController extends Controller
     public function index(Request $request): JsonResponse
     {
         // Сегменты нужны списку админки (колонка «Сегмент»).
-        $query = Promotion::with(['triggerProducts', 'giftProducts', 'segments:segments.id,segments.name,segments.is_active']);
+        $query = Promotion::with(['tiers', 'triggerProducts', 'giftProducts', 'segments:segments.id,segments.name,segments.is_active']);
 
         // Фильтры
         if ($request->has('is_active')) {
@@ -72,12 +74,14 @@ class PromotionController extends Controller
      */
     public function store(Request $request): JsonResponse
     {
+        $tiered = $request->input('type') === Promotion::TYPE_TIERED_DISCOUNT;
         $validator = Validator::make($request->all(), [
+            'type' => ['nullable', Rule::in([Promotion::TYPE_GIFT, Promotion::TYPE_TIERED_DISCOUNT])],
             'name' => 'required|string|max:255',
             'description' => 'nullable|string',
             'starts_at' => 'nullable|date',
             'ends_at' => 'nullable|date|after_or_equal:starts_at',
-            'min_purchase_amount' => 'required|numeric|min:0',
+            'min_purchase_amount' => [$tiered ? 'nullable' : 'required', 'numeric', 'min:0'],
             'allow_promo_codes' => 'required|boolean',
             'is_stackable' => 'boolean',
             'is_active' => 'boolean',
@@ -85,12 +89,13 @@ class PromotionController extends Controller
             'max_uses' => 'nullable|integer|min:1',
             'trigger_product_ids' => 'required|array|min:1',
             'trigger_product_ids.*' => 'exists:products,id',
-            'gift_products' => 'required|array|min:1',
+            'gift_products' => $tiered ? 'nullable|array' : 'required|array|min:1',
             'gift_products.*.product_id' => 'required|exists:products,id',
             'gift_products.*.quantity' => 'required|integer|min:1',
-        ] + $this->variantRules(), $this->validationMessages(), $this->validationAttributes());
+        ] + $this->tierRules($tiered) + $this->variantRules(), $this->validationMessages(), $this->validationAttributes());
 
         $this->checkVariantOwnership($validator, $request);
+        $this->checkTiersGrow($validator, $request, $tiered);
 
         if ($validator->fails()) {
             return response()->json([
@@ -103,11 +108,13 @@ class PromotionController extends Controller
         $validated = $validator->validated();
 
         $promotion = Promotion::create([
+            'type' => $tiered ? Promotion::TYPE_TIERED_DISCOUNT : Promotion::TYPE_GIFT,
             'name' => $validated['name'],
             'description' => $validated['description'] ?? null,
             'starts_at' => $validated['starts_at'] ?? null,
             'ends_at' => $validated['ends_at'] ?? null,
-            'min_purchase_amount' => $validated['min_purchase_amount'],
+            // У ступенчатой акции порог — количество товаров, а не сумма.
+            'min_purchase_amount' => $tiered ? 0 : $validated['min_purchase_amount'],
             'allow_promo_codes' => $validated['allow_promo_codes'],
             'is_stackable' => $validated['is_stackable'] ?? false,
             'is_active' => $validated['is_active'] ?? true,
@@ -117,9 +124,13 @@ class PromotionController extends Controller
 
         // Привязываем товары-триггеры и товары-подарки
         $promotion->triggerProducts()->sync($this->triggerSyncData($validated['trigger_product_ids'], $request));
-        $promotion->giftProducts()->sync($this->giftSyncData($validated['gift_products']));
+        if ($tiered) {
+            $this->saveTiers($promotion, $validated['tiers']);
+        } else {
+            $promotion->giftProducts()->sync($this->giftSyncData($validated['gift_products']));
+        }
 
-        $promotion->load(['triggerProducts', 'giftProducts']);
+        $promotion->load(['tiers', 'triggerProducts', 'giftProducts']);
         $this->attachSelectedVariants([$promotion]);
 
         return response()->json([
@@ -134,7 +145,7 @@ class PromotionController extends Controller
      */
     public function show(Promotion $promotion): JsonResponse
     {
-        $promotion->load(['triggerProducts', 'giftProducts', 'usages.giftProduct', 'usages.client']);
+        $promotion->load(['tiers', 'triggerProducts', 'giftProducts', 'usages.giftProduct', 'usages.client']);
 
         $stats = $this->promotionService->getPromotionStats($promotion);
         $this->attachSelectedVariants([$promotion]);
@@ -153,12 +164,15 @@ class PromotionController extends Controller
      */
     public function update(Request $request, Promotion $promotion): JsonResponse
     {
+        // Вид акции задаётся при создании и не меняется: от него зависят уже оформленные заказы и статистика.
+        $tiered = $promotion->isTieredDiscount();
+
         $validator = Validator::make($request->all(), [
             'name' => 'string|max:255',
             'description' => 'nullable|string',
             'starts_at' => 'nullable|date',
             'ends_at' => 'nullable|date|after_or_equal:starts_at',
-            'min_purchase_amount' => 'numeric|min:0',
+            'min_purchase_amount' => [$tiered ? 'nullable' : 'sometimes', 'numeric', 'min:0'],
             'allow_promo_codes' => 'boolean',
             'is_stackable' => 'boolean',
             'is_active' => 'boolean',
@@ -169,9 +183,10 @@ class PromotionController extends Controller
             'gift_products' => 'array',
             'gift_products.*.product_id' => 'required|exists:products,id',
             'gift_products.*.quantity' => 'required|integer|min:1',
-        ] + $this->variantRules(), $this->validationMessages(), $this->validationAttributes());
+        ] + $this->tierRules($tiered, true) + $this->variantRules(), $this->validationMessages(), $this->validationAttributes());
 
         $this->checkVariantOwnership($validator, $request);
+        $this->checkTiersGrow($validator, $request, $tiered);
 
         if ($validator->fails()) {
             return response()->json([
@@ -183,7 +198,15 @@ class PromotionController extends Controller
 
         $validated = $validator->validated();
 
+        if ($tiered) {
+            unset($validated['min_purchase_amount']);
+        }
+
         $promotion->update($validated);
+
+        if ($tiered && isset($validated['tiers'])) {
+            $this->saveTiers($promotion, $validated['tiers']);
+        }
 
         // Обновляем товары-триггеры
         if (isset($validated['trigger_product_ids'])) {
@@ -191,11 +214,11 @@ class PromotionController extends Controller
         }
 
         // Обновляем товары-подарки
-        if (isset($validated['gift_products'])) {
+        if (! $tiered && isset($validated['gift_products'])) {
             $promotion->giftProducts()->sync($this->giftSyncData($validated['gift_products']));
         }
 
-        $promotion = $promotion->fresh(['triggerProducts', 'giftProducts']);
+        $promotion = $promotion->fresh(['tiers', 'triggerProducts', 'giftProducts']);
         $this->attachSelectedVariants([$promotion]);
 
         return response()->json([
@@ -251,10 +274,14 @@ class PromotionController extends Controller
             $copy->giftProducts()->sync($giftSync);
         }
 
+        foreach ($promotion->tiers as $tier) {
+            $copy->tiers()->create($tier->only(['min_quantity', 'discount_percent']));
+        }
+
         return response()->json([
             'success' => true,
             'message' => 'Копия акции создана',
-            'data' => $copy->load(['triggerProducts', 'giftProducts']),
+            'data' => $copy->load(['tiers', 'triggerProducts', 'giftProducts']),
         ], 201);
     }
 
@@ -330,6 +357,60 @@ class PromotionController extends Controller
             'message' => $promotion->is_active ? 'Акция активирована' : 'Акция деактивирована',
             'data' => $promotion,
         ]);
+    }
+
+    /** Правила ступеней: у ступенчатой акции нужна хотя бы одна, у подарочной поле не принимается. */
+    private function tierRules(bool $tiered, bool $updating = false): array
+    {
+        if (! $tiered) {
+            return [];
+        }
+
+        return [
+            'tiers' => ($updating ? 'sometimes|' : '').'required|array|min:1|max:20',
+            'tiers.*.min_quantity' => 'required|integer|min:1|max:1000|distinct',
+            'tiers.*.discount_percent' => 'required|numeric|min:0.01|max:99',
+        ];
+    }
+
+    /** Чем больше товаров, тем выше скидка: ступень с меньшим процентом, чем у предыдущей, — почти наверняка опечатка. */
+    private function checkTiersGrow(\Illuminate\Validation\Validator $validator, Request $request, bool $tiered): void
+    {
+        if (! $tiered || ! is_array($request->input('tiers'))) {
+            return;
+        }
+
+        $validator->after(function ($validator) use ($request) {
+            if ($validator->errors()->has('tiers') || $validator->errors()->has('tiers.*')) {
+                return;
+            }
+
+            $previous = null;
+            foreach (collect($request->input('tiers'))->sortBy(fn ($tier) => (int) $tier['min_quantity']) as $tier) {
+                if ($previous && (float) $tier['discount_percent'] <= (float) $previous['discount_percent']) {
+                    $validator->errors()->add('tiers', sprintf(
+                        'Скидка от %d шт. должна быть больше, чем от %d шт.',
+                        $tier['min_quantity'],
+                        $previous['min_quantity']
+                    ));
+
+                    return;
+                }
+                $previous = $tier;
+            }
+        });
+    }
+
+    private function saveTiers(Promotion $promotion, array $tiers): void
+    {
+        DB::transaction(function () use ($promotion, $tiers) {
+            $promotion->tiers()->delete();
+            $promotion->tiers()->createMany(array_map(fn (array $tier) => [
+                'min_quantity' => (int) $tier['min_quantity'],
+                'discount_percent' => round((float) $tier['discount_percent'], 2),
+            ], $tiers));
+        });
+        $promotion->unsetRelation('tiers');
     }
 
     /** Необязательный выбор вариантов: trigger_variants[product_id] и gift_products.*.variant_ids. */
@@ -430,6 +511,20 @@ class PromotionController extends Controller
     private function validationMessages(): array
     {
         return [
+            'type.in' => 'Некорректный вид акции.',
+            'tiers.required' => 'Добавьте хотя бы одну ступень скидки.',
+            'tiers.array' => 'Ступени скидки должны быть массивом.',
+            'tiers.min' => 'Добавьте хотя бы одну ступень скидки.',
+            'tiers.max' => 'Ступеней скидки не может быть больше 20.',
+            'tiers.*.min_quantity.required' => 'Укажите количество товаров для каждой ступени.',
+            'tiers.*.min_quantity.integer' => 'Количество товаров в ступени должно быть целым числом.',
+            'tiers.*.min_quantity.min' => 'Количество товаров в ступени должно быть не меньше 1.',
+            'tiers.*.min_quantity.max' => 'Количество товаров в ступени не может быть больше 1000.',
+            'tiers.*.min_quantity.distinct' => 'Количество товаров в ступенях не должно повторяться.',
+            'tiers.*.discount_percent.required' => 'Укажите размер скидки для каждой ступени.',
+            'tiers.*.discount_percent.numeric' => 'Размер скидки в ступени должен быть числом.',
+            'tiers.*.discount_percent.min' => 'Размер скидки в ступени должен быть больше 0.',
+            'tiers.*.discount_percent.max' => 'Размер скидки в ступени не может быть больше 99%.',
             'name.required' => 'Укажите название акции.',
             'name.string' => 'Название акции должно быть строкой.',
             'name.max' => 'Название акции не должно превышать 255 символов.',

@@ -7,6 +7,7 @@ use App\Models\Discountable;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\PromoCode;
+use App\Services\Promotion\TieredDiscountService;
 use App\Traits\ProductsTrait;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -145,7 +146,26 @@ class PromoCodeService
 
 
 
-        $applicableWithPrices = $this->calculateProductsPrices($applicable, $promoCode, $customerType);
+        // Ступенчатая акция считается по всей корзине: и по товарам с промокодом, и без него.
+        $quantities = (array) $request->get('quantities', []);
+        $tiers = app(TieredDiscountService::class)->evaluate(
+            array_map(fn (array $row) => $row + [
+                'quantity' => $this->cartQuantity($quantities, $row['product_id'], $row['variant_id']),
+            ], array_merge($applicable, $notApplicable)),
+            $client?->id,
+            true
+        );
+        $applicableTiers = [];
+        $notApplicableTiers = [];
+        foreach ($tiers['lines'] as $index => $line) {
+            if ($index < count($applicable)) {
+                $applicableTiers[$index] = $line;
+            } else {
+                $notApplicableTiers[$index - count($applicable)] = $line;
+            }
+        }
+
+        $applicableWithPrices = $this->calculateProductsPrices($applicable, $promoCode, $customerType, $applicableTiers);
 
         // Фиксированный промокод — скидка на весь заказ: номинал делится между позициями
         // пропорционально стоимости (нужны количества: quantities[productId][variantId|0]).
@@ -156,7 +176,7 @@ class PromoCodeService
                 (array) $request->get('quantities', [])
             );
         }
-        $notApplicableWithPrices = $this->calculateProductsPrices($notApplicable, null, $customerType);
+        $notApplicableWithPrices = $this->calculateProductsPrices($notApplicable, null, $customerType, $notApplicableTiers);
 
         // Минимальная сумма заказа промокода (сертификат «Красного конверта» — от 3 000 ₽): считается по всей
         // корзине, а не только по товарам, к которым применим код; цены — после товарных скидок, до промокода.
@@ -189,6 +209,7 @@ class PromoCodeService
                 ],
                 'applicable_products' => $applicableWithPrices,
                 'not_applicable_products' => $notApplicableWithPrices,
+                'tiered_promotions' => $tiers['promotions'],
             ];
         }
 
@@ -205,6 +226,7 @@ class PromoCodeService
                 'customer_type' => $promoCode->customer_type ?? PromoCode::CUSTOMER_TYPE_ALL,
             ],
             'applicable_products' => $applicableWithPrices,
+            'tiered_promotions' => $tiers['promotions'],
         ];
 
 
@@ -276,6 +298,12 @@ class PromoCodeService
         return $rows;
     }
 
+    /** Количество позиции из quantities[productId][variantId|0] (по умолчанию 1). */
+    private function cartQuantity(array $quantities, int $productId, ?int $variantId): int
+    {
+        return max(1, (int) ($quantities[$productId][$variantId ?: 0] ?? 1));
+    }
+
     /**
      * Сумма товаров корзины после товарных скидок, до промокода (позиции «Подарочный сертификат» не считаются).
      *
@@ -300,12 +328,13 @@ class PromoCodeService
     private function calculateProductsPrices(
         array $products,
         ?PromoCode $promoCode = null,
-        ?string $customerType = null
+        ?string $customerType = null,
+        array $tierLines = []
     ): array
     {
         $result = [];
 
-        foreach ($products as $item) {
+        foreach ($products as $index => $item) {
             $productId = $item['product_id'];
             $variantId = $item['variant_id'] ?? null;
 
@@ -328,6 +357,14 @@ class PromoCodeService
 
             // Шаг 1: Применяем обычную скидку продукта
             $this->applyDiscountToProduct($model, $customerType);
+
+            // Шаг 1.5: ступенчатая акция — от цены после скидки товара
+            $tierPercent = (float) ($tierLines[$index]['percent'] ?? 0);
+            $tierDiscount = TieredDiscountService::unitDiscount((float) $model->price, $tierPercent);
+            if ($tierDiscount > 0) {
+                $model->old_price = max((float) $model->old_price, (float) $model->price);
+                $model->price = round((float) $model->price - $tierDiscount, 2);
+            }
 
             $priceAfterDiscount = $model->price;
             $discountInfo = [
@@ -366,6 +403,10 @@ class PromoCodeService
                 'old_price' => $model->old_price ? (float)$model->old_price : null,
                 'price_after_discount' => (float)$priceAfterDiscount,
                 'final_price' => $promoInfo ? (float)$promoInfo['price_with_promo'] : (float)$priceAfterDiscount,
+
+                // Ступенчатая акция (уже учтена в price_after_discount), за штуку
+                'tier_discount' => $tierDiscount,
+                'tier_discount_percent' => $tierDiscount > 0 ? $tierPercent : null,
 
                 // Информация о скидке продукта
                 'discount' => $discountInfo,

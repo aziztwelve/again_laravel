@@ -214,7 +214,8 @@ class CartController extends Controller
             abort_unless($item['available'], 422, 'Товар «'.$item['name'].'» больше недоступен.');
             abort_unless($item['quantity'] > 0 && $item['stock_quantity'] >= $item['quantity'],
                 422, 'Недостаточно товара «'.$item['name'].'» на складе.');
-            $price = $pricing->priceItemsForEstimate([$item], null, $cart->client)[0]['price'] ?? null;
+            // Цена без ступенчатой акции: она зависит от всей корзины, её посчитает создание заказа.
+            $price = $pricing->priceItemsForEstimate([$item], null, $cart->client, false)[0]['price'] ?? null;
             abort_if($price === null, 422, 'Не удалось рассчитать цену товара «'.$item['name'].'».');
             $items[] = [
                 'product_id' => $item['product_id'],

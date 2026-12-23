@@ -304,6 +304,9 @@ class OrderController extends Controller
                 $this->orderCreationService->updateOrderTotals($order, $totals);
             }
 
+            // Ступенчатые акции: скидка уже в ценах позиций, здесь — учёт использования и запись в историю.
+            app(\App\Services\Promotion\TieredDiscountService::class)->recordForOrder($order, $itemsValidation['validated_items']);
+
             // 7.5. Применяем акции (накопительные/стекируемые подарки)
             if (! empty($promotions)) {
                 $this->orderCreationService->applyPromotionsToOrder($order, $promotions, $order->client_id);

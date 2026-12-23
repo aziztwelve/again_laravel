@@ -1240,8 +1240,12 @@ class OrderUpdateService
                 : \App\Models\Discount::CUSTOMER_TYPE_GUEST;
             $this->orderValidationService->applyDiscountToProduct($model, $customerType);
 
-            $perUnitDiscount = (float) ($model->total_discount ?? 0);
-            $newPrice = (float) $model->price;
+            // Ступенчатая акция заказа: процент зафиксирован в позиции при оформлении.
+            $tierDiscount = app(\App\Services\Promotion\TieredDiscountService::class)
+                ->snapshotUnitDiscount($order, $item, (float) $model->price);
+
+            $perUnitDiscount = (float) ($model->total_discount ?? 0) + $tierDiscount;
+            $newPrice = (float) $model->price - $tierDiscount;
 
             $item->update([
                 'price'    => round($newPrice, 2),
