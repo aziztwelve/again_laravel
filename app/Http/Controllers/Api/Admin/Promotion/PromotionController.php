@@ -24,8 +24,15 @@ class PromotionController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        // Сегменты нужны списку админки (колонка «Сегмент»).
-        $query = Promotion::with(['tiers', 'triggerProducts', 'giftProducts', 'segments:segments.id,segments.name,segments.is_active']);
+        // Сегменты нужны списку админки (колонка «Сегмент»). Товары — только поля, которые показывает
+        // форма акции: с описаниями ответ на 8 акций весил около 650 КБ.
+        $productFields = 'products.id,products.name,products.sku,products.price,products.has_variants';
+        $query = Promotion::with([
+            'tiers',
+            "triggerProducts:{$productFields}",
+            "giftProducts:{$productFields}",
+            'segments:segments.id,segments.name,segments.is_active',
+        ]);
 
         // Фильтры
         if ($request->has('is_active')) {

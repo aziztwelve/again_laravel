@@ -418,6 +418,32 @@ class TieredDiscountPromotionTest extends TestCase
             ->assertJsonCount(1, 'data.data')->assertJsonPath('data.data.0.id', $id);
     }
 
+    public function test_admin_list_returns_only_product_fields_the_form_needs(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $trigger = $this->product(1500, ['description' => 'Длинное описание', 'has_variants' => true]);
+        $variant = ProductVariant::create([
+            'product_id' => $trigger->id, 'name' => 'M', 'sku' => 't-'.uniqid(), 'price' => 1500, 'stock_quantity' => 5, 'is_active' => true,
+        ]);
+        $gift = $this->product(500, ['description' => 'Описание подарка']);
+        $promotion = $this->promotion([$trigger]);
+        $promotion->triggerProducts()->sync([$trigger->id => ['variant_ids' => [$variant->id]]]);
+        $promotion->giftProducts()->sync([$gift->id => ['quantity' => 2]]);
+
+        $row = $this->getJson('/api/promotions?search='.urlencode($promotion->name))->assertOk()->json('data.data.0');
+
+        $this->assertSame($trigger->id, $row['trigger_products'][0]['id']);
+        $this->assertSame($trigger->name, $row['trigger_products'][0]['name']);
+        $this->assertEquals(1500, $row['trigger_products'][0]['price']);
+        $this->assertTrue($row['trigger_products'][0]['has_variants']);
+        $this->assertSame([$variant->id], $row['trigger_products'][0]['pivot']['variant_ids']);
+        $this->assertSame('M', $row['trigger_products'][0]['selected_variants'][0]['name']);
+        $this->assertSame($gift->name, $row['gift_products'][0]['name']);
+        $this->assertSame(2, (int) $row['gift_products'][0]['pivot']['quantity']);
+        $this->assertArrayNotHasKey('description', $row['trigger_products'][0]);
+        $this->assertArrayNotHasKey('description', $row['gift_products'][0]);
+    }
+
     public function test_admin_rejects_wrong_tiers(): void
     {
         Sanctum::actingAs(User::factory()->create());
