@@ -19,7 +19,11 @@ trait ImageTrait
         $img_names = ['original', 'lg', 'md', 'sm']; // remove names then
         $img_sizes = [1024, 512, 256, 128]; // remove sizes then
 
-        $extension = $image->getClientOriginalExtension();
+        $extension = strtolower($image->getClientOriginalExtension());
+        // PNG и JPEG храним в WebP: файл в несколько раз легче при том же качестве.
+        if (in_array($extension, ['png', 'jpg', 'jpeg'], true)) {
+            $extension = 'webp';
+        }
         $randomInt = crc32(uniqid());
 
         // $ids = [];

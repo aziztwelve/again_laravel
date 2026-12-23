@@ -24,7 +24,7 @@ class BulkUpdateProductAttributesRequest extends FormRequest
             'product_ids.*' => 'required|integer|exists:products,id',
             'attributes' => 'required|array|min:1',
             'attributes.absorbency_level' => 'nullable|integer|min:0|max:6',
-            'attributes.fit_type' => 'nullable|in:low,tall',
+            'attributes.fit_type' => 'nullable|in:low,medium,tall',
             'attributes.weight' => 'nullable|numeric|min:0',
             'attributes.length' => 'nullable|numeric|min:0',
             'attributes.width' => 'nullable|numeric|min:0',
@@ -52,7 +52,7 @@ class BulkUpdateProductAttributesRequest extends FormRequest
             'attributes.absorbency_level.min' => 'Уровень впитываемости не может быть меньше 0.',
             'attributes.absorbency_level.max' => 'Уровень впитываемости не может быть больше 6.',
 
-            'attributes.fit_type.in' => 'Тип посадки должен быть "low" (низкая) или "tall" (высокая).',
+            'attributes.fit_type.in' => 'Тип посадки должен быть "low" (низкая), "medium" (средняя) или "tall" (высокая).',
 
             'attributes.weight.numeric' => 'Вес должен быть числом.',
             'attributes.weight.min' => 'Вес не может быть отрицательным.',

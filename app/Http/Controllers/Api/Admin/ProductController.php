@@ -348,7 +348,11 @@ class ProductController extends Controller
             'colors' => 'nullable|array',
             'variants' => 'nullable|array',
             'marketplace_links' => 'nullable|json',
-            'fit_type' => 'nullable|in:low,tall',
+            'fit_type' => 'nullable|in:low,medium,tall',
+            'seo_title' => 'nullable|string|max:255',
+            'seo_description' => 'nullable|string|max:500',
+            // JSON {"имя файла": "подпись"}: в multipart имена полей с точками PHP портит.
+            'image_alts' => 'nullable|json',
         ];
     }
 
@@ -498,6 +502,8 @@ class ProductController extends Controller
 
                 $this->update_variant_images($request, $variant, $uuid);
             }
+
+            $this->update_image_alts($product, $validated['image_alts'] ?? null);
 
             DB::commit();
 
@@ -675,6 +681,36 @@ class ProductController extends Controller
                 $position = (int)$request->get($key);
                 $this->save_images($productImage, Product::class, $product->id, $position);
             }
+        }
+    }
+
+    /**
+     * Одно и то же фото хранится отдельной записью у товара и у каждого его варианта,
+     * поэтому подпись сохраняем всем записям этого товара с тем же файлом.
+     */
+    private function update_image_alts(Product $product, ?string $json): void
+    {
+        $alts = json_decode((string) $json, true);
+        if (!is_array($alts)) {
+            return;
+        }
+
+        $variantIds = ProductVariant::where('product_id', $product->id)->pluck('id');
+        $changed = false;
+
+        foreach ($alts as $path => $alt) {
+            $alt = is_string($alt) ? mb_substr(trim($alt), 0, 255) : '';
+
+            $changed = ImageModel::query()
+                ->where('path', (string) $path)
+                ->where(fn ($query) => $query
+                    ->where(fn ($q) => $q->where('item_type', Product::class)->where('item_id', $product->id))
+                    ->orWhere(fn ($q) => $q->where('item_type', ProductVariant::class)->whereIn('item_id', $variantIds)))
+                ->update(['alt' => $alt !== '' ? $alt : null]) > 0 || $changed;
+        }
+
+        if ($changed) {
+            Product::whereKey($product->id)->update(['content_updated_at' => now()]);
         }
     }
 

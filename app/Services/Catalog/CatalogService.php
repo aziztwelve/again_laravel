@@ -78,7 +78,8 @@ class CatalogService
                 },
                 'colors:id,name,code',
                 'defaultUnit',
-                'variants',
+                'variants.images',
+                'variants.table_color',
             ]);
 
 

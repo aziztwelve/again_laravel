@@ -51,7 +51,17 @@ class Product extends Model implements HasMedia
         'marketplace_links',
         'display_order',
         'absorbency_level',
+        'seo_title',
+        'seo_description',
+    ];
 
+    /**
+     * Поля, правка которых меняет страницу товара. По ним ставится content_updated_at –
+     * дата для sitemap.xml: updated_at не подходит, его меняет каждая синхронизация остатков.
+     */
+    private const CONTENT_FIELDS = [
+        'name', 'slug', 'description', 'price', 'is_active', 'fit_type',
+        'absorbency_level', 'marketplace_links', 'seo_title', 'seo_description',
     ];
 
     protected $guarded = ["id"];
@@ -72,6 +82,7 @@ class Product extends Model implements HasMedia
         'marketplace_links' => 'array',
         'display_order' => 'integer',
         'absorbency_level' => 'integer',
+        'content_updated_at' => 'datetime',
     ];
 
     /**
@@ -86,6 +97,12 @@ class Product extends Model implements HasMedia
     protected static function boot()
     {
         parent::boot();
+
+        static::saving(function ($product) {
+            if (!$product->exists || $product->isDirty(self::CONTENT_FIELDS)) {
+                $product->content_updated_at = now();
+            }
+        });
 
         static::creating(function ($product) {
             $product->slug = $product->generateUniqueSlug($product->name);

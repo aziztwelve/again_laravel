@@ -79,6 +79,10 @@ class ProductNumberTwoResouce extends JsonResource
             'slug' => $this->slug,
             'code' => $this->code,
             'description' => $this->description,
+            $this->mergeWhen($isAdmin, [
+                'seo_title' => $this->seo_title,
+                'seo_description' => $this->seo_description,
+            ]),
             'type' => $this->type,
             'default_unit_id' => $this->default_unit_id,
             'is_active' => $this->is_active,

@@ -21,7 +21,7 @@ class UpdateProductAttributesRequest extends FormRequest
     {
         return [
             'absorbency_level' => 'nullable|integer|min:0|max:6',
-            'fit_type' => 'nullable|in:low,tall',
+            'fit_type' => 'nullable|in:low,medium,tall',
             'weight' => 'nullable|numeric|min:0',
             'length' => 'nullable|numeric|min:0',
             'width' => 'nullable|numeric|min:0',
@@ -39,7 +39,7 @@ class UpdateProductAttributesRequest extends FormRequest
             'absorbency_level.min' => 'Уровень впитываемости не может быть меньше 0.',
             'absorbency_level.max' => 'Уровень впитываемости не может быть больше 6.',
 
-            'fit_type.in' => 'Тип посадки должен быть "low" (низкая) или "tall" (высокая).',
+            'fit_type.in' => 'Тип посадки должен быть "low" (низкая), "medium" (средняя) или "tall" (высокая).',
 
             'weight.numeric' => 'Вес должен быть числом.',
             'weight.min' => 'Вес не может быть отрицательным.',

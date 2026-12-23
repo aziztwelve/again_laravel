@@ -121,6 +121,7 @@ class MediaLibraryController extends Controller
                     'order' => $target->images()->count() + 1,
                     'is_main' => !$target->images()->exists(),
                     'blur_hash' => $sourceImage->blur_hash,
+                    'alt' => $sourceImage->alt,
                 ]));
             }
 

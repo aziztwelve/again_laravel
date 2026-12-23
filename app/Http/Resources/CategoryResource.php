@@ -13,6 +13,8 @@ class CategoryResource extends JsonResource
             'name' => $this->name,
             'slug' => $this->slug,
             'description' => $this->description,
+            'seo_title' => $this->seo_title,
+            'seo_description' => $this->seo_description,
             'depth' => $this->depth,
             'parent_id' => $this->parent_id,
 

@@ -202,6 +202,10 @@ Route::prefix('/public')->group(function () {
             ->name('restore');
     });
 
+    // SEO витрины: тексты страниц и данные для sitemap.xml (docs/tasks/seo-basics.md)
+    Route::get('/seo/page', [\App\Http\Controllers\Api\Public\SeoController::class, 'page']);
+    Route::get('/seo/sitemap', [\App\Http\Controllers\Api\Public\SeoController::class, 'sitemap']);
+
     Route::prefix('catalog')->name('catalog.')->group(function () {
 
         // Категории для меню каталога
@@ -1200,6 +1204,11 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::post('/{rule}/toggle', [\App\Http\Controllers\Api\Admin\FreeShippingRuleController::class, 'toggle'])->name('toggle');
         Route::delete('/{rule}', [\App\Http\Controllers\Api\Admin\FreeShippingRuleController::class, 'destroy'])->name('destroy');
     });
+
+    // SEO страниц без своей записи в базе (Настройки → SEO страниц)
+    Route::get('/seo-pages', [\App\Http\Controllers\Api\Admin\SeoPageController::class, 'index']);
+    Route::post('/seo-pages', [\App\Http\Controllers\Api\Admin\SeoPageController::class, 'store']);
+    Route::put('/seo-pages/{seoPage}', [\App\Http\Controllers\Api\Admin\SeoPageController::class, 'update']);
 
     Route::prefix('/third-party-integrations')->group(function () {
 

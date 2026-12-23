@@ -14,6 +14,7 @@ class ImageResource extends JsonResource
             'id' => $this->id,
             'blur_hash' => $this->blur_hash,
             'path' => $this->path,
+            'alt' => $this->alt,
 //            'full_url' => $this->path ? url(Storage::url($this->path)) : null,
             'order' => $this->order,
             'is_main' => $this->is_main ?? false,

@@ -101,7 +101,12 @@ class CatalogController extends Controller
                 [
                     'category' => $category ? [
                         'id' => $category->id,
-                        'name' => $category->name
+                        'name' => $category->name,
+                        'slug' => $category->slug,
+                        'seo_title' => $category->seo_title,
+                        'seo_description' => $category->seo_description,
+                        // Служебные категории открываются по ссылке, но в поиск не идут.
+                        'is_public' => $category->isPublicOnStorefront(),
                     ] : null,
                 ]
             )
@@ -125,7 +130,13 @@ class CatalogController extends Controller
 
         $this->applyDiscountToProduct($product, $customerType);
 
-        $product->load('variants');
+        $product->load(['variants.images', 'variants.table_color']);
+        $reviews = $product->reviews()->visibleOnStorefront()
+            ->selectRaw('COUNT(*) as total, AVG(rating) as average')->toBase()->first();
+        if ($reviews && $reviews->total > 0) {
+            $product->storefront_reviews_count = $reviews->total;
+            $product->storefront_reviews_avg = $reviews->average;
+        }
         if ($product->relationLoaded('variants')) {
             foreach ($product->variants as $variant) {
                 $this->applyDiscountToProduct($variant, $customerType);

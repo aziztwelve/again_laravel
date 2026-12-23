@@ -58,6 +58,8 @@ class CategoryController extends Controller
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'description' => 'nullable|string',
+            'seo_title' => 'nullable|string|max:255',
+            'seo_description' => 'nullable|string|max:500',
             'parent_id' => 'nullable|exists:categories,id',
             'product_ids' => 'nullable|array',
             'product_ids.*' => 'exists:products,id',
@@ -79,6 +81,8 @@ class CategoryController extends Controller
         $category = new Category();
         $category->name = $validated['name'];
         $category->description = $validated['description'] ?? null;
+        $category->seo_title = $validated['seo_title'] ?? null;
+        $category->seo_description = $validated['seo_description'] ?? null;
         $category->show_in_catalog_menu = $validated['show_in_catalog_menu'] ?? false;
         $category->show_as_home_banner = $validated['show_as_home_banner'] ?? false;
         $category->is_new_product = $validated['is_new_product'] ?? false;
@@ -130,6 +134,8 @@ class CategoryController extends Controller
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'description' => 'nullable|string',
+            'seo_title' => 'nullable|string|max:255',
+            'seo_description' => 'nullable|string|max:500',
             'parent_id' => 'nullable|exists:categories,id',
             'product_ids' => 'nullable|array',
             'product_ids.*' => 'exists:products,id',
@@ -153,6 +159,12 @@ class CategoryController extends Controller
 
         $category->name = $validated['name'];
         $category->description = $validated['description'] ?? null;
+        // Форма без SEO-полей (открытая до обновления админки) не должна стереть тексты.
+        foreach (['seo_title', 'seo_description'] as $field) {
+            if (array_key_exists($field, $validated)) {
+                $category->{$field} = $validated[$field];
+            }
+        }
         $category->show_in_catalog_menu = $validated['show_in_catalog_menu'] ?? $category->show_in_catalog_menu;
         $category->show_as_home_banner = $validated['show_as_home_banner'] ?? $category->show_as_home_banner;
         $category->is_new_product = $validated['is_new_product'] ?? $category->is_new_product;

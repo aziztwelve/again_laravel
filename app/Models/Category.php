@@ -34,7 +34,10 @@ class Category extends Model
         'banner_image_mobile',
 
         'is_new_product',
-        'is_coming_soon'
+        'is_coming_soon',
+
+        'seo_title',
+        'seo_description',
     ];
 
     protected $casts = [
@@ -60,6 +63,15 @@ class Category extends Model
                 $category->slug = $category->generateUniqueSlug($category->name);
             }
         });
+    }
+
+    /**
+     * Открытый раздел каталога: есть в меню или среди баннеров главной. Остальные категории
+     * служебные («Товары на главной», «Услуги») и в поиск не попадают.
+     */
+    public function isPublicOnStorefront(): bool
+    {
+        return $this->show_in_catalog_menu || $this->show_as_home_banner;
     }
 
     public function getDepthAttribute()

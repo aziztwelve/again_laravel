@@ -18,6 +18,8 @@ class ProductPublicResource extends JsonResource
      */
     public function toArray(Request $request): array
     {
+        // Каталогу полные описания и фото каждого размера не нужны (?compact=1).
+        $compact = $request->boolean('compact');
         $colors = collect();
         $sizes = collect();
         $available_variants = collect();
@@ -29,7 +31,7 @@ class ProductPublicResource extends JsonResource
 //            'variants' => $collectedVariants->toArray(),
 //        ]);
 
-        $collectedVariants->each(function ($variant) use (&$colors, &$sizes, &$available_variants) {
+        $collectedVariants->each(function ($variant) use (&$colors, &$sizes, &$available_variants, $compact) {
             $size = null;
 
             // Извлекаем размер из названия варианта
@@ -64,7 +66,7 @@ class ProductPublicResource extends JsonResource
                 'in_stock' => (float)$variant->stock_quantity > 0,
                 'price' => (float)$variant->price,
                 'old_price' => $variant->old_price ? (float)$variant->old_price : null,
-                'images' => $variant->images ? ImageResource::collection($variant->images) : null,
+                'images' => !$compact && $variant->images ? ImageResource::collection($variant->images) : null,
             ]);
         });
 
@@ -72,7 +74,9 @@ class ProductPublicResource extends JsonResource
             'id' => $this->id,
             'name' => $this->name,
             'slug' => $this->slug,
-            'description' => $this->description,
+            'description' => $compact ? null : $this->description,
+            'seo_title' => $this->seo_title,
+            'seo_description' => $this->seo_description,
             'display_order' => (int)$this->display_order,
 
             // Характеристики
@@ -107,10 +111,17 @@ class ProductPublicResource extends JsonResource
 
             // Рейтинг
             'avg_rating' => $this->reviews_avg_rating ? round($this->reviews_avg_rating, 2) : null,
+            // Для разметки schema.org: только отзывы, которые видны на странице товара.
+            'rating' => $this->when(isset($this->storefront_reviews_count), fn () => [
+                'value' => round((float) $this->storefront_reviews_avg, 2),
+                'count' => (int) $this->storefront_reviews_count,
+            ]),
 
             // Изображения
-            'main_image' => $this->main_image ? new ImageResource($this->main_image) : null,
-            'images' => ImageResource::collection($this->images ?? []),
+            'main_image' => $this->main_image
+                ? $this->imageWithColor($request, $this->main_image, $collectedVariants)
+                : null,
+            'images' => $this->imagesWithColors($request, $collectedVariants),
 
             // Варианты (цвета, размеры)
             'available_variants' => $available_variants,
@@ -122,6 +133,29 @@ class ProductPublicResource extends JsonResource
 
             // Дополнительно
             'marketplace_links' => $this->marketplace_links ?: null,
+        ];
+    }
+
+    private function imagesWithColors(Request $request, $variants): array
+    {
+        return collect($this->images ?? [])
+            ->map(fn ($image) => $this->imageWithColor($request, $image, $variants))
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Цвет на фото – для подписи alt. Известен, если это фото привязано к вариантам ровно одного цвета.
+     */
+    private function imageWithColor(Request $request, $image, $variants): array
+    {
+        $colors = $variants
+            ->filter(fn ($variant) => $variant->table_color && $variant->images->contains('path', $image->path))
+            ->map(fn ($variant) => $variant->table_color->name)
+            ->unique();
+
+        return (new ImageResource($image))->toArray($request) + [
+            'color' => $colors->count() === 1 ? $colors->first() : null,
         ];
     }
 }

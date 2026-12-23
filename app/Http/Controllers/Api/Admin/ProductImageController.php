@@ -50,12 +50,12 @@ class ProductImageController extends Controller
 
         $filePath = storage_path("app/public/products/{$name}");
 
-
         if (!file_exists($filePath)) {
-            $filePath = public_path('images/default.png');
+            return response()->file(public_path('images/default.png'));
         }
 
-        return response()->file($filePath);
+        // Имя файла уникально для каждой загрузки: новое фото получает новое имя, поэтому кэш можно держать год.
+        return response()->file($filePath, ['Cache-Control' => 'public, max-age=31536000, immutable']);
     }
 
 
