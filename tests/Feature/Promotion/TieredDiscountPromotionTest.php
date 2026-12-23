@@ -393,6 +393,31 @@ class TieredDiscountPromotionTest extends TestCase
         $this->putJson("/api/promotions/{$id}", ['is_active' => false])->assertOk()->assertJsonCount(1, 'data.tiers');
     }
 
+    public function test_admin_creates_one_day_promotion_and_finds_it_by_name(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $today = now()->format('Y-m-d');
+        $name = 'Один день '.uniqid();
+        $payload = [
+            'type' => 'tiered_discount', 'name' => $name, 'allow_promo_codes' => false, 'is_active' => true,
+            'starts_at' => "{$today}T00:00:00.000Z", 'ends_at' => "{$today}T00:00:00.000Z",
+            'trigger_product_ids' => [$this->product()->id],
+            'tiers' => [['min_quantity' => 3, 'discount_percent' => 10]],
+        ];
+
+        $id = $this->postJson('/api/promotions', $payload)->assertCreated()->json('data.id');
+        $promotion = Promotion::findOrFail($id);
+        $this->assertSame("{$today} 00:00:00", $promotion->starts_at->format('Y-m-d H:i:s'));
+        $this->assertSame("{$today} 23:59:59", $promotion->ends_at->format('Y-m-d H:i:s'));
+        $this->assertTrue(Promotion::currentlyRunning()->whereKey($id)->exists());
+
+        $this->postJson('/api/promotions', ['ends_at' => now()->subDay()->format('Y-m-d').'T00:00:00.000Z'] + $payload)
+            ->assertStatus(422)->assertJsonValidationErrors('ends_at');
+
+        $this->getJson('/api/promotions?search='.urlencode($name))->assertOk()
+            ->assertJsonCount(1, 'data.data')->assertJsonPath('data.data.0.id', $id);
+    }
+
     public function test_admin_rejects_wrong_tiers(): void
     {
         Sanctum::actingAs(User::factory()->create());
