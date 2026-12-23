@@ -11,6 +11,7 @@ use App\Models\CategoryProduct;
 use App\Models\Discount;
 use App\Models\Product;
 use App\Models\ProductVariant;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 
 class DiscountController extends Controller
@@ -54,7 +55,16 @@ class DiscountController extends Controller
 
     public function store(DiscountRequest $request)
     {
-        $discount = Discount::create($request->validated());
+        $validated = $request->validated();
+
+        // Скидку создали выключенной, а её срок уже идёт: без этой отметки планировщик включил бы её через минуту.
+        // Выключенная скидка с будущим началом, как и раньше, включится сама в день начала.
+        $startsLater = ! empty($validated['starts_at']) && Carbon::parse($validated['starts_at'])->isFuture();
+        if (array_key_exists('is_active', $validated) && ! $validated['is_active'] && ! $startsLater) {
+            $validated['is_manually_disabled'] = true;
+        }
+
+        $discount = Discount::create($validated);
 
         if ($request->discount_type === 'specific') {
             if ($request->has('products')) {
@@ -181,24 +191,34 @@ class DiscountController extends Controller
         ]);
     }
 
+    /**
+     * Привязать товары к скидке. Товары у других скидок забирает только скидка, которая действует прямо сейчас,
+     * и только у тех, что тоже действуют. Выключенная, скрытая, будущая и законченная скидка лишь привязывается:
+     * 23.12.2026 сохранение выключенной скидки «Ко всем товарам» сняло с товаров все рабочие скидки сайта.
+     */
     private function reassignProductsToDiscount(array $productIds, Discount $discount): void
     {
-        Discount::whereHas('products', function ($query) use ($productIds) {
-            $query->whereIn('products.id', $productIds);
-        })->get()->each(function ($oldDiscount) use ($productIds) {
-            $oldDiscount->products()->detach($productIds);
-        });
+        if ($discount->isActingNow()) {
+            Discount::activeNow()->whereKeyNot($discount->id)->whereHas('products', function ($query) use ($productIds) {
+                $query->whereIn('products.id', $productIds);
+            })->get()->each(function ($oldDiscount) use ($productIds) {
+                $oldDiscount->products()->detach($productIds);
+            });
+        }
 
         $discount->products()->attach($productIds);
     }
 
+    /** То же для вариантов, см. {@see reassignProductsToDiscount}. */
     private function reassignVariantsToDiscount(array $variantIds, Discount $discount): void
     {
-        Discount::whereHas('productVariants', function ($query) use ($variantIds) {
-            $query->whereIn('product_variants.id', $variantIds);
-        })->get()->each(function ($oldDiscount) use ($variantIds) {
-            $oldDiscount->productVariants()->detach($variantIds);
-        });
+        if ($discount->isActingNow()) {
+            Discount::activeNow()->whereKeyNot($discount->id)->whereHas('productVariants', function ($query) use ($variantIds) {
+                $query->whereIn('product_variants.id', $variantIds);
+            })->get()->each(function ($oldDiscount) use ($variantIds) {
+                $oldDiscount->productVariants()->detach($variantIds);
+            });
+        }
 
         $discount->productVariants()->attach($variantIds);
     }
@@ -222,6 +242,7 @@ class DiscountController extends Controller
         $copy = $discount->replicate();
         $copy->name = $this->buildCopyName($discount->name);
         $copy->is_active = false;
+        $copy->is_manually_disabled = true; // иначе планировщик включит копию через минуту
         $copy->save();
 
         // Копируем полиморфные связи как есть (attach сам проставит discountable_type).

@@ -60,14 +60,29 @@ class Discount extends Model
             && (!$this->ends_at || $this->ends_at->isFuture());
     }
 
-    /** Скидки, которые действуют прямо сейчас: включены, уже начались и ещё не закончились. */
+    /** Действует для покупателей прямо сейчас: включена, в пределах срока и не скрыта. */
+    public function isActingNow(): bool
+    {
+        return $this->isValid() && $this->customer_type !== self::CUSTOMER_TYPE_HIDDEN;
+    }
+
+    /**
+     * Скидки, которые действуют для покупателей прямо сейчас: включены, в пределах срока и не скрыты.
+     *
+     * Товар может быть привязан к нескольким скидкам (выключенная и будущая товары у действующей не забирают),
+     * поэтому порядок важен: первой идёт та, что началась позже. Запланированная скидка в своё время перекрывает
+     * обычную, а после окончания обычная возвращается сама.
+     */
     public function scopeActiveNow(Builder $query): void
     {
         $now = now();
 
         $query->where('discounts.is_active', true)
             ->where(fn ($q) => $q->whereNull('discounts.starts_at')->orWhere('discounts.starts_at', '<=', $now))
-            ->where(fn ($q) => $q->whereNull('discounts.ends_at')->orWhere('discounts.ends_at', '>=', $now));
+            ->where(fn ($q) => $q->whereNull('discounts.ends_at')->orWhere('discounts.ends_at', '>=', $now))
+            ->where(fn ($q) => $q->whereNull('discounts.customer_type')
+                ->orWhere('discounts.customer_type', '!=', self::CUSTOMER_TYPE_HIDDEN))
+            ->orderByDesc('discounts.starts_at');
     }
 
     public function categories()
