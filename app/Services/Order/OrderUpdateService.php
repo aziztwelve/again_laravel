@@ -251,6 +251,13 @@ class OrderUpdateService
 
             $order->update($filteredData);
 
+            // Промокод и акции: отменённый заказ их не занимает, возвращённый в работу занимает снова.
+            if ($originalSnapshot['status'] !== OrderStatus::CANCELLED && $order->status === OrderStatus::CANCELLED) {
+                app(OrderUsageService::class)->release($order);
+            } elseif ($reopening) {
+                app(OrderUsageService::class)->retake($order);
+            }
+
             if ($reopening && $order->moysklad_demand_uuid) {
                 \App\Jobs\RestoreOrderStockInMoySkladJob::dispatch($order->id)->afterCommit();
             }

@@ -14,7 +14,6 @@ use App\Models\UtmLink;
 use App\Services\GiftCard\GiftCardService;
 use App\Services\Promotion\PromotionService;
 use Exception;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 
@@ -698,19 +697,7 @@ class OrderCreationService
             // приходит из МойСклад при следующей синхронизации.
 
             // Возвращаем использование промокода (если был применен)
-            if ($order->promo_code_id) {
-                $promoCode = PromoCode::find($order->promo_code_id);
-                if ($promoCode) {
-                    DB::table('promo_codes')
-                        ->where('id', $promoCode->id)
-                        ->update(['times_used' => DB::raw('GREATEST(times_used - 1, 0)')]);
-
-                    // Удаляем запись об использовании
-                    $promoCode->usages()
-                        ->where('order_id', $order->id)
-                        ->delete();
-                }
-            }
+            app(OrderUsageService::class)->releasePromoCode($order);
 
             // Отменяем акцию (если была применена)
             if ($order->promotion_id || \App\Models\PromotionUsage::where('order_id', $order->id)->exists()) {
