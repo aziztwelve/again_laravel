@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\Measure;
 use Illuminate\Database\Eloquent\Concerns\HasRelationships;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -35,6 +36,12 @@ class ProductVariant extends Model
         'additional_cost' => 'decimal:2',
         'is_active' => 'boolean'
     ];
+
+    /** Вес всегда в килограммах: граммы из старой вкладки админки или из МойСклад переводятся при записи. */
+    public function setWeightAttribute(mixed $value): void
+    {
+        $this->attributes['weight'] = $value === null || $value === '' ? null : Measure::kilograms($value);
+    }
 
     public function product()
     {

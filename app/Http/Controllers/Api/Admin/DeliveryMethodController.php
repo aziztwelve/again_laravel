@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Admin;
 
+use App\Support\Measure;
 use App\Http\Controllers\Controller;
 use App\Models\DeliveryMethod;
 use App\Models\DeliveryMethodByCountry;
@@ -167,7 +168,8 @@ class DeliveryMethodController extends Controller
             $quantity = isset($item['quantity']) ? (int) $item['quantity'] : 1;
 
             // Суммируем вес
-            $total_weight += $product->weight * $quantity;
+            $weight = Measure::firstPositive($product->weight, $product instanceof ProductVariant ? $product->product?->weight : null);
+            $total_weight += (Measure::grams($weight) ?? 0) * $quantity;
 
             // Простейшая эвристика для размера коробки (упрощенно):
             $dimensions['length'] = max($dimensions['length'], $product->length);
@@ -208,7 +210,7 @@ class DeliveryMethodController extends Controller
             }
 
             $packages[] = [
-                'weight' => $product->weight,
+                'weight' => Measure::grams($product->weight),
                 'length' => $product->length,
                 'width' => $product->width,
                 'height' => $product->height,

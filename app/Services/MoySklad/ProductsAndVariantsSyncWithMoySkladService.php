@@ -2,6 +2,7 @@
 
 namespace App\Services\MoySklad;
 
+use App\Support\Measure;
 use App\Models\Color;
 use App\Models\DeliveryServiceSetting;
 use App\Models\Product;
@@ -19,7 +20,6 @@ class ProductsAndVariantsSyncWithMoySkladService
     private string $baseURL = "https://api.moysklad.ru/api/remap/1.2";
 
     // Константы для ограничений значений
-    private const MAX_WEIGHT = 99999999.99; // Максимальный вес в граммах
     private const MAX_PRICE = 999999999.99; // Максимальная цена
     private const MAX_STOCK = 2147483647; // Максимальное количество для INT
     private const MIN_VALUE = 0; // Минимальное значение
@@ -151,10 +151,6 @@ class ProductsAndVariantsSyncWithMoySkladService
         return $intValue;
     }
 
-    /**
-     * МойСклад отдаёт вес товара в граммах. Это же значение храним у товара:
-     * его напрямую используют расчёты СДЭК и Яндекс.Доставки.
-     */
     /** Ставка НДС товара (%): effectiveVat при включённом НДС, иначе null. */
     private function extractVat($data): ?int
     {
@@ -167,9 +163,10 @@ class ProductsAndVariantsSyncWithMoySkladService
         return is_numeric($vat) ? (int) $vat : null;
     }
 
+    /** Вес в килограммах, до грамма. Если в МойСклад вписали граммы (117), получится 0.117. */
     private function extractWeight($data): float
     {
-        return $this->normalizeNumericValue($data->weight ?? 0, self::MAX_WEIGHT);
+        return Measure::kilograms($data->weight ?? 0);
     }
 
     /**

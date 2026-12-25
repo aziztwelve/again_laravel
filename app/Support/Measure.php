@@ -8,12 +8,29 @@ namespace App\Support;
  */
 final class Measure
 {
+    /** Меньше этого числа — килограммы, от него — граммы (товаров легче 5 г и тяжелее 5 кг в магазине нет). */
+    private const KILOGRAMS_LIMIT = 5;
+
+    /**
+     * Вес для карточки товара: в базе и в админке он хранится в килограммах, как в МойСклад.
+     * Число от 5 введено в граммах (117) и переводится в килограммы (0.117).
+     */
+    public static function kilograms(mixed $value): float
+    {
+        if (! is_numeric($value) || (float) $value <= 0) {
+            return 0.0;
+        }
+
+        $value = (float) $value;
+
+        return round($value < self::KILOGRAMS_LIMIT ? $value : $value / 1000, 3);
+    }
+
     /**
      * Вес товара в граммах или null, если веса нет.
      *
-     * В базе веса лежат в разных единицах: из МойСклад приходят граммы
-     * (68…233), а введённые вручную — килограммы (0.1…0.6). Реальный вес
-     * товара меньше 5 г невозможен, поэтому значения до 5 считаем килограммами.
+     * В карточках товаров вес в килограммах (см. kilograms), службам доставки нужны
+     * граммы. Значения от 5 считаем уже переведёнными в граммы.
      */
     public static function grams(mixed $value): ?int
     {
@@ -21,7 +38,7 @@ final class Measure
             return null;
         }
 
-        $grams = (float) $value < 5 ? (float) $value * 1000 : (float) $value;
+        $grams = (float) $value < self::KILOGRAMS_LIMIT ? (float) $value * 1000 : (float) $value;
 
         return max(1, (int) round($grams));
     }

@@ -133,7 +133,7 @@ class PayloadBuilder
 
     private function place(array $items, string $placeBarcode): array
     {
-        $weight = array_sum(array_map(fn ($item) => (float) ($item['weight'] ?? 500) * (int) ($item['quantity'] ?? 1), $items));
+        $weight = array_sum(array_map(fn ($item) => (Measure::grams($item['weight'] ?? null) ?? 500) * (int) ($item['quantity'] ?? 1), $items));
         return [
             'barcode' => $placeBarcode,
             'physical_dims' => ['weight_gross' => max(1, (int) $weight), 'dx' => 20, 'dy' => 15, 'dz' => 10],

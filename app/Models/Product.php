@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\Measure;
 use App\Models\Review\Review;
 use App\Support\RichText\DescriptionHtml;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -113,6 +114,12 @@ class Product extends Model implements HasMedia
                 $product->slug = $product->generateUniqueSlug($product->name);
             }
         });
+    }
+
+    /** Вес всегда в килограммах: граммы из старой вкладки админки или из МойСклад переводятся при записи. */
+    public function setWeightAttribute(mixed $value): void
+    {
+        $this->attributes['weight'] = $value === null || $value === '' ? null : Measure::kilograms($value);
     }
 
     public function recipeItems(): MorphMany
