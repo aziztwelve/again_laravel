@@ -31,8 +31,17 @@ class ProductOrderService
                 ];
             }
 
+            // Порядок 0 – у нового товара, который ещё никуда не ставили: вставляем его на место,
+            // а товары с этого места и дальше сдвигаем на один вниз
+            if ($oldOrder < 1) {
+                Product::where('display_order', '>=', $newOrder)
+                    ->where('id', '!=', $productId)
+                    ->where('is_active', true)
+                    ->whereNull('deleted_at')
+                    ->increment('display_order');
+            }
             // Если новый порядок меньше старого, сдвигаем товары вверх
-            if ($newOrder < $oldOrder) {
+            elseif ($newOrder < $oldOrder) {
                 Product::whereBetween('display_order', [$newOrder, $oldOrder - 1])
                     ->where('id', '!=', $productId)
                     ->where('is_active', true)
