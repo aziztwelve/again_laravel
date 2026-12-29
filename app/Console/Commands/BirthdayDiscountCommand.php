@@ -23,12 +23,15 @@ class BirthdayDiscountCommand extends Command
      */
     private const VALID_DAYS = 6;
 
+    /** За сколько дней до дня рождения промокод выдаётся в обычном случае. */
+    private const DAYS_BEFORE = 3;
+
     public function handle(): int
     {
         try {
             $this->info('🎂 Обработка скидок на день рождения...');
 
-            // Шаг 1: Найти клиентов у кого ДР за 3 дня
+            // Шаг 1: Найти клиентов, у кого ДР через 3 дня или раньше (в том числе уже наступил, но срок ещё идёт)
             $this->findAndCreateBirthdayDiscounts();
 
             // Шаг 2: Отправить напоминание в последний день действия
@@ -41,7 +44,7 @@ class BirthdayDiscountCommand extends Command
 
             return Command::SUCCESS;
 
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             Log::error('BirthdayDiscountCommand: Error', [
                 'error' => $e->getMessage(),
                 'trace' => $e->getTraceAsString(),
@@ -53,56 +56,70 @@ class BirthdayDiscountCommand extends Command
     }
 
     /**
-     * Шаг 1: Найти клиентов у кого ДР за 3 дня и создать промокоды
+     * Шаг 1: Выдать промокод тем, у кого сейчас идёт срок действия: от 3 дней до ДР до 3 дней после него.
+     *
+     * Обычно это клиенты, у кого ДР ровно через 3 дня. Остальные дни нужны тем, кто заполнил дату рождения позже:
+     * сайт обещает за неё подарок, а при поиске ровно «через 3 дня» такой клиент не получал ничего.
      */
     protected function findAndCreateBirthdayDiscounts(): void
     {
-        // Дата через 3 дня
-        $birthdayDate = Carbon::now()->addDays(3)->toDateString();
+        $today = Carbon::today();
 
-        // Формат: 0821 (месяц-день)
-        $birthdayMonth = Carbon::now()->addDays(3)->format('m');
-        $birthdayDay = Carbon::now()->addDays(3)->format('d');
+        // «месяц-день» => дата ДР, для которой сегодня действует промокод
+        $birthdays = [];
+        for ($offset = self::DAYS_BEFORE - self::VALID_DAYS; $offset <= self::DAYS_BEFORE; $offset++) {
+            $date = $today->copy()->addDays($offset);
+            $birthdays[$date->format('m-d')] = $date;
+        }
 
-        $clients = UserProfile::whereRaw("DATE_FORMAT(birthday, '%m-%d') = ?", ["{$birthdayMonth}-{$birthdayDay}"])
-            ->whereNotNull('client_id')
+        $profiles = UserProfile::whereNotNull('birthday')
+            ->whereIn(\DB::raw("DATE_FORMAT(birthday, '%m-%d')"), array_keys($birthdays))
+            // Профиль мог остаться от удалённого клиента
+            ->whereHas('client')
             ->with('client.profile')
             ->get();
 
-        $this->info('📅 Найдено клиентов с ДР через 3 дня: '.$clients->count());
+        $this->info('📅 Найдено клиентов с ДР в сроке действия промокода: '.$profiles->count());
 
-        foreach ($clients as $profile) {
+        foreach ($profiles as $profile) {
             try {
 
-                // Проверяем есть ли уже промокод на ДР для этого клиента
-                $existingPromo = $profile->client->promoCodes()
-                    ->where('template_type', 'birthday')
-                    ->wherePivot('birthday_discount', true)
-                    ->wherePivot('notified_at', '>=', Carbon::now()->subDays(self::VALID_DAYS))
-                    ->first();
+                // Проверяем есть ли уже промокод на ДР для этого клиента. Сравниваем по дате, без времени: у выданного
+                // в последний день время выдачи уже раньше, чем «сейчас минус 6 дней».
+                $alreadyIssued = \DB::table('promo_code_client')
+                    ->where('client_id', $profile->client_id)
+                    ->where('birthday_discount', true)
+                    ->whereDate('notified_at', '>=', $today->copy()->subDays(self::VALID_DAYS)->toDateString())
+                    ->exists();
 
-                if ($existingPromo) {
+                if ($alreadyIssued) {
                     $this->info("⏭️  Клиент #{$profile->client_id} уже имеет ДР промокод");
 
                     continue;
                 }
 
+                $birthday = $birthdays[Carbon::parse($profile->birthday)->format('m-d')];
+                $issueDate = $birthday->copy()->subDays(self::DAYS_BEFORE);
+                $lastDay = $issueDate->copy()->addDays(self::VALID_DAYS);
+
                 // Получаем или создаём один промокод на ДР для всех клиентов
                 $promoCode = $this->getBirthdayPromoCode();
 
-                // Добавляем клиента к промокоду
+                // От notified_at считается последний день (карточка в профиле, напоминание, снятие кода). При поздней
+                // выдаче пишем положенную дату, а не сегодняшнюю, иначе срок вышел бы за 3 дня после ДР.
                 $profile->client->promoCodes()->attach($promoCode->id, [
                     'birthday_discount' => true,
-                    'notified_at' => Carbon::now(),
-                    'reminder_sent' => false,
+                    'notified_at' => $issueDate->copy()->setTimeFrom(Carbon::now()),
+                    // Выдан в последний день: второе письмо «сегодня крайний день» следом не нужно
+                    'reminder_sent' => $lastDay->isSameDay($today),
                 ]);
 
                 // Отправляем уведомление
-                $this->sendBirthdayNotification($profile);
+                $this->sendBirthdayNotification($profile, $birthday, $lastDay);
 
                 $this->info("✅ Клиент #{$profile->client_id} добавлен к ДР скидке");
 
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 Log::error('BirthdayDiscountCommand: Error creating discount', [
                     'client_id' => $profile->client_id,
                     'error' => $e->getMessage(),
@@ -154,7 +171,7 @@ class BirthdayDiscountCommand extends Command
 
                 $this->info("✅ Напоминание отправлено клиенту #{$client->id}");
 
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 Log::error('BirthdayDiscountCommand: Error sending reminder', [
                     'error' => $e->getMessage(),
                 ]);
@@ -220,19 +237,32 @@ class BirthdayDiscountCommand extends Command
     }
 
     /**
-     * Отправить уведомление о ДР скидке
+     * Отправить уведомление о ДР скидке. При поздней выдаче вместо общего срока пишем точную последнюю дату.
      */
-    protected function sendBirthdayNotification(UserProfile $profile): void
+    protected function sendBirthdayNotification(UserProfile $profile, ?Carbon $birthday = null, ?Carbon $lastDay = null): void
     {
+        $today = Carbon::today();
+        $isLate = $birthday && $lastDay && $birthday->lt($today->copy()->addDays(self::DAYS_BEFORE));
+
+        $occasion = match (true) {
+            $isLate && $birthday->isSameDay($today) => 'с днем рождения',
+            $isLate && $birthday->lt($today) => 'с прошедшим днем рождения',
+            default => 'с предстоящим днем рождения',
+        };
+
+        $term = $isLate
+            ? "Важно: промокод действует до {$lastDay->format('d.m.Y')} включительно!"
+            : 'Важно: промокод действует за 3 дня до дня рождения и 3 дня после него!';
+
         $clientName = $profile->first_name ?? $profile->client->email;
 
         $frontendUrl = rtrim((string) config('app.frontend_url'), '/');
         $promoPageUrl = $frontendUrl.'/profile/sales';
 
         // Единый текст для всех утверждённых транзакционных каналов.
-        $message = "Здравствуйте {$clientName}, наша команда «Again» от души поздравляет вас с предстоящим днем рождения!\n\n".
+        $message = "Здравствуйте {$clientName}, наша команда «Again» от души поздравляет вас {$occasion}!\n\n".
             "Желаем вам отличного настроения, радости и улыбок! Также от нас — промокод на товары в нашем магазине в честь дня рождения.\n\n".
-            "Важно: промокод действует за 3 дня до дня рождения и 3 дня после него! Не упустите оформить заказ по выгодной цене!\n\n".
+            "{$term} Не упустите оформить заказ по выгодной цене!\n\n".
             "🎁 Чтобы посмотреть и использовать ваш промокод, перейдите по ссылке:\n".
             "{$promoPageUrl}\n\n".
             'С уважением, команда «Again»';
