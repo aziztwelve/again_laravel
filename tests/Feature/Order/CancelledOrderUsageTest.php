@@ -110,6 +110,23 @@ class CancelledOrderUsageTest extends TestCase
         $this->assertUsage(0, 4);
     }
 
+    public function test_auto_cancel_keeps_the_gift_for_an_order_paid_later(): void
+    {
+        $this->order->updateQuietly(['reservation_expires_at' => now()->subMinute()]);
+        $this->artisan('orders:cancel-unpaid')->assertSuccessful();
+
+        $order = $this->order->fresh();
+        $this->assertSame(OrderStatus::CANCELLED, $order->status);
+        $this->assertUsage(0, 4);
+        $this->assertSame(1, $order->items()->where('is_gift', true)->where('promotion_id', $this->gift->id)->count());
+
+        // Оплата пришла после автоотмены, менеджер вернул заказ в «Новый».
+        $order->updateQuietly(['payment_status' => PaymentStatus::PAID]);
+        $this->setStatus('new');
+        $this->assertUsage(1, 5);
+        $this->assertSame(1, $order->items()->where('is_gift', true)->count());
+    }
+
     public function test_second_cancel_does_not_release_twice(): void
     {
         $this->setStatus('cancelled');

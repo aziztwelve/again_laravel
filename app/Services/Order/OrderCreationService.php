@@ -696,13 +696,9 @@ class OrderCreationService
             // доступное количество (с учётом резерва под активные заказы)
             // приходит из МойСклад при следующей синхронизации.
 
-            // Возвращаем использование промокода (если был применен)
-            app(OrderUsageService::class)->releasePromoCode($order);
-
-            // Отменяем акцию (если была применена)
-            if ($order->promotion_id || \App\Models\PromotionUsage::where('order_id', $order->id)->exists()) {
-                $this->promotionService->cancelPromotionFromOrder($order);
-            }
+            // Возвращаем использование промокода и акций. Подарок остаётся в заказе: клиент может оплатить
+            // уже после автоотмены, и заказ, возвращённый в работу, должен уехать с подарком (заказ 43350).
+            app(OrderUsageService::class)->release($order);
 
             // Обновляем статус заказа
             $previousStatus = $order->status;
