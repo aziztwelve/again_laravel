@@ -178,14 +178,12 @@ class CatalogService
             });
         }
 
-        // Для ручных подборок («Новинки», «Новинки 8», «Товары на главной 4/8»,
-        // «Косметика»)
-        // порядок задаётся
-        // позицией товара в категории (админка), а не полем display_order.
-        $isManualNewCategory = $category
-            && in_array($category->slug, ['novinki', 'novinki-8', 'tovary-na-glavnoi-4', 'tovary-na-glavnoi-8', 'kosmetika'], true)
-            && !$category->is_new_product;
-        if ($isManualNewCategory) {
+        // Внутри категории порядок задаёт позиция товара из админки, а не общий display_order.
+        // Автоматические категории («новинки», «скоро в продаже») собираются не по привязке.
+        $isManualCategory = $category
+            && !$category->is_new_product
+            && !$category->is_coming_soon;
+        if ($isManualCategory) {
             $query->join('category_product as category_sort', function ($join) use ($category) {
                 $join->on('category_sort.product_id', '=', 'products.id')
                     ->where('category_sort.category_id', $category->id);
@@ -202,8 +200,8 @@ class CatalogService
             $query->orderByRaw('CASE WHEN stock_quantity > 0 THEN 0 ELSE 1 END');
         }
 
-        if ($isManualNewCategory) {
-            $query->orderBy('category_sort.position');
+        if ($isManualCategory) {
+            $query->orderBy('category_sort.position')->orderBy('products.id');
         } else {
             $query->orderBy($sortBy, $sortOrder);
         }
