@@ -43,7 +43,8 @@ class ImportReviewsFull extends Command
         'Passion AGAIN' => 'Passion AGAIN',
         'Sexy AGAIN' => 'Sexy AGAIN',
         'Body AGAIN' => 'Body AGAIN',
-        'BOX AGAIN' => 'BOX бель',
+        // Не «BOX бель»: под него подходит другой товар – «BOX белья teens».
+        'BOX AGAIN' => 'BOX AGAIN',
         'Любимый SET от доктора Садовская' => 'Любимый SET',
         'LOVE SET' => 'LOVE SET',
     ];

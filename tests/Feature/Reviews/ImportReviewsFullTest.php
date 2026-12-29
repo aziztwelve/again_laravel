@@ -172,6 +172,28 @@ class ImportReviewsFullTest extends TestCase
         $this->assertSame(0, Review::count());
     }
 
+    public function test_box_reviews_go_to_box_again_and_not_to_teens(): void
+    {
+        $teens = $this->makeProduct('BOX белья teens', true, 'box-belia-teens-test');
+        $box = $this->makeProduct('BOX AGAIN', true, 'box-again-test');
+
+        $client = Client::factory()->create(['email' => 'teens@example.com']);
+        $teensReview = Review::create([
+            'client_id' => $client->id,
+            'reviewable_type' => Product::class,
+            'reviewable_id' => $teens->id,
+            'content' => 'Отзыв именно на подростковый бокс',
+            'rating' => 5,
+        ]);
+
+        $this->writeCsv([$this->baseRow(['Название Товара' => 'BOX AGAIN'])]);
+
+        $this->artisan('import:reviews:full', ['path' => $this->csvPath])->assertSuccessful();
+
+        $this->assertSame(1, Review::where('reviewable_id', $box->id)->count());
+        $this->assertSame([$teensReview->id], Review::where('reviewable_id', $teens->id)->pluck('id')->all());
+    }
+
     public function test_unpublished_row_is_not_published(): void
     {
         $product = $this->makeProduct('Менструальные трусы Passion AGAIN', true);
