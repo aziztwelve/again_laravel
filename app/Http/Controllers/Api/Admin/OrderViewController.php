@@ -15,6 +15,7 @@ use App\Services\Order\OrderCreationService;
 use App\Services\Order\OrderCustomFieldsService;
 use App\Services\Order\OrderDiscountService;
 use App\Services\Order\OrderPaymentBalance;
+use App\Services\Order\OrderReceiptAmounts;
 use App\Services\Order\OrderUpdateService;
 use App\Services\Payment\PaymentRefundService;
 use App\Services\Delivery\YandexDeliveryService;
@@ -126,6 +127,8 @@ class OrderViewController extends Controller
             'client_stats' => $clientStats,
             'history' => $this->formatHistory($order),
             'payments' => $this->formatPayments($order),
+            // Печать товарного чека: цены до скидки и сама скидка.
+            'receipt' => app(OrderReceiptAmounts::class)->forOrder($order),
             // Блок «Расчёты»: оплачено, возвращено, итог, к доплате или к возврату (деньги не двигает).
             'payment_balance' => app(OrderPaymentBalance::class)->forOrder($order),
             'refundable_payments' => app(PaymentRefundService::class)->refundablePayments($order),

@@ -62,7 +62,7 @@
                 <table style="width:100%" cellspacing="0" cellpadding="0">
                     @foreach($order->items as $item)
                         @php
-                            $unitPrice = (float) ($item->unit_price ?? $item->price ?? 0);
+                            $unitPrice = (float) ($itemPrices[$item->id] ?? $item->price ?? 0);
                             $qty = (int) $item->quantity;
                             $rowTotal = $unitPrice * $qty;
                             $productName = $item->product->name ?? $item->legacy_name ?? '—';

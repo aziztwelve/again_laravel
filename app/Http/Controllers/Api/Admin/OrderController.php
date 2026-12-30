@@ -21,6 +21,7 @@ use App\Services\Order\OrderDeletionService;
 use App\Services\Order\OrderFilterService;
 use App\Services\Order\OrderHistoryService;
 use App\Services\Order\OrderItemService;
+use App\Services\Order\OrderReceiptAmounts;
 use App\Services\Order\OrderUpdateService;
 use App\Services\Order\OrderValidationService;
 use App\Services\PromoCode\PromoCodeValidationService;
@@ -1061,15 +1062,7 @@ class OrderController extends Controller
             ?: $order->first_name
             ?: null;
 
-        $subtotal = $order->items->sum(function ($item) {
-            $unitPrice = (float) ($item->unit_price ?? $item->price ?? 0);
-            return $unitPrice * (int) $item->quantity;
-        });
-
-        $discountAmount =
-            (float) ($order->discount_amount ?? 0)
-            + (float) ($order->total_promo_discount ?? 0)
-            + (float) ($order->total_items_discount ?? 0);
+        $receipt = app(OrderReceiptAmounts::class)->forOrder($order);
 
         $discountLabel = $order->promoCode?->code
             ?? $order->promotion?->name
@@ -1148,8 +1141,9 @@ class OrderController extends Controller
                 [
                     'order' => $order,
                     'customerName' => $customerName,
-                    'subtotal' => $subtotal,
-                    'discountAmount' => $discountAmount,
+                    'itemPrices' => $receipt['prices'],
+                    'subtotal' => $receipt['subtotal'],
+                    'discountAmount' => $receipt['discount'],
                     'discountLabel' => $discountLabel,
                     'deliveryAddress' => $deliveryAddress,
                     'deliveryMethodLine' => $deliveryMethodLine,
