@@ -106,6 +106,7 @@ class FreeShippingController extends Controller
             'candidates' => $candidates,
             'progress' => $this->freeShippingService->progress($context),
             'progresses' => $this->freeShippingService->progresses($context),
+            'reached' => $this->freeShippingService->reached($context),
         ]);
     }
 

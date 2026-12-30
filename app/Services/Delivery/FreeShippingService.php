@@ -166,6 +166,36 @@ class FreeShippingService
     }
 
     /**
+     * Виды доставки, которые при этой сумме уже бесплатны, – для подписи в корзине:
+     * порог пункта выдачи взят, а подсказка считает остаток до курьерской доставки.
+     *
+     * @return array<int, array{service:string|null, delivery_type:string}>
+     */
+    public function reached(FreeShippingContext $context): array
+    {
+        $context = $this->withResolvedGeo($context);
+        $reached = [];
+
+        foreach ($this->activeRules() as $rule) {
+            if (! $this->conditionsMatch($rule, $context, lenient: true)
+                || $this->qualifyingAmount($rule, $context) + 0.001 < (float) $rule->min_order_amount) {
+                continue;
+            }
+
+            foreach (array_filter((array) $rule->services) ?: [null] as $service) {
+                foreach (array_filter((array) $rule->delivery_types) as $deliveryType) {
+                    $reached[($service ?? 'any').':'.$deliveryType] = [
+                        'service' => $service,
+                        'delivery_type' => $deliveryType,
+                    ];
+                }
+            }
+        }
+
+        return array_values($reached);
+    }
+
+    /**
      * Оценка списка вариантов доставки, показанных покупателю.
      *
      * @param  array<int, array{key?:string, service?:string, delivery_type?:string, price?:float}>  $candidates

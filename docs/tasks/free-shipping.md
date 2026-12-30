@@ -255,7 +255,8 @@ final class FreeShippingContext {
     {"key": "cdek:136", "is_free": true, "price": 0, "rule": {"id": 3, "name": "Доставка_СДЭК_ПВЗ", "min_order_amount": 5000}},
     {"key": "yandex:time_interval", "is_free": false, "price": 890, "rule": null}
   ],
-  "progress": {"rule_name": "Курьер от 7900", "min_order_amount": 7900, "remaining": 2700}
+  "progress": {"rule_name": "Курьер от 7900", "min_order_amount": 7900, "remaining": 2700},
+  "reached": [{"service": "yandex", "delivery_type": "pickup"}]   // уже бесплатно – подпись в корзине
 }
 ```
 

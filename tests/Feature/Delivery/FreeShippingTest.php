@@ -534,6 +534,21 @@ class FreeShippingTest extends TestCase
             ->assertJsonFragment(['service' => 'cdek', 'delivery_type' => 'postamat']);
     }
 
+    public function test_public_evaluate_endpoint_lists_delivery_that_is_already_free(): void
+    {
+        $this->rule(['min_order_amount' => 4500, 'services' => ['yandex'], 'delivery_types' => ['pickup'],
+            'payment_methods' => ['card_ru', 'robokassa', 'yandex_pay']]);
+        $this->rule(['min_order_amount' => 7900, 'services' => ['cdek'], 'delivery_types' => ['courier']]);
+
+        foreach ([4499 => [], 4500 => ['yandex:pickup'], 5900 => ['yandex:pickup'], 7900 => ['yandex:pickup', 'cdek:courier']] as $price => $expected) {
+            $reached = $this->postJson('/api/public/delivery/free-shipping/evaluate', [
+                'items' => [['product_id' => $this->product($price)->id, 'quantity' => 1]],
+            ])->assertOk()->json('reached');
+
+            $this->assertSame($expected, array_map(fn ($r) => $r['service'].':'.$r['delivery_type'], $reached), "Сумма {$price}");
+        }
+    }
+
     // === Админский CRUD ===
 
     public function test_admin_can_create_and_update_rule(): void
