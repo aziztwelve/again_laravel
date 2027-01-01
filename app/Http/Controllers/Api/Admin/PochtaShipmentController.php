@@ -73,6 +73,24 @@ class PochtaShipmentController extends Controller
         }
     }
 
+    /** Почтоматы рядом с адресом получателя: менеджер выбирает один для типа отправления «Постамат». */
+    public function postamats(Request $request, Order $order, PochtaDeliveryService $delivery): JsonResponse
+    {
+        if (! $this->authorization->canView($request->user(), $order)) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        $data = $request->validate(['near' => 'required|string|max:500']);
+
+        try {
+            return $this->ok('', ['postamats' => $delivery->postamats($data['near'])]);
+        } catch (\InvalidArgumentException $exception) {
+            return $this->error($exception->getMessage(), 422);
+        } catch (\RuntimeException $exception) {
+            return $this->error($exception->getMessage(), 502);
+        }
+    }
+
     /** Создаёт отправление в «Новых» кабинета Почты. Обратимо, пока отправление не в партии. */
     public function store(Request $request, Order $order): JsonResponse
     {
@@ -84,6 +102,7 @@ class PochtaShipmentController extends Controller
             'mail_type' => 'required|string|max:50',
             'mass' => 'required|integer|min:1|max:100000',
             'declared_value' => 'nullable|numeric|min:0|max:100000000',
+            'dimension_type' => 'nullable|string|in:S,M,L,XL',
             'options' => 'nullable|array|max:10',
             'options.*' => 'string|in:'.implode(',', array_keys(PochtaDeliveryService::OPTION_FIELDS)),
             'recipient' => 'required|array',
@@ -480,6 +499,7 @@ class PochtaShipmentController extends Controller
             'barcode' => $shipment->barcode,
             'batch_name' => $shipment->batch_name,
             'mail_type' => $shipment->mail_type,
+            'type_name' => $this->typeName($shipment->mail_type, $shipment->mail_category, $shipment),
             'mail_category' => $shipment->mail_category,
             'mass' => $shipment->mass,
             'declared_value' => $shipment->declared_value / 100,
@@ -499,6 +519,7 @@ class PochtaShipmentController extends Controller
             'status' => $batch->status,
             'sending_date' => $batch->sending_date?->toDateString(),
             'mail_type' => $batch->mail_type,
+            'type_name' => $this->typeName($batch->mail_type, $batch->mail_category, $batch->shipments->first()),
             'mail_category' => $batch->mail_category,
             'shipments_count' => $batch->shipments_count,
             'f103_sent_at' => $batch->f103_sent_at?->toIso8601String(),
@@ -514,6 +535,15 @@ class PochtaShipmentController extends Controller
                 'last_error' => $shipment->last_error,
             ])->values(),
         ];
+    }
+
+    /** Название вида, как в списке «Тип отправления». За границу — по коду страны в отправленном запросе. */
+    private function typeName(?string $mailType, ?string $mailCategory, ?PochtaShipment $shipment): string
+    {
+        $russia = (int) config('pochta_countries.RU', 643);
+        $direct = (int) data_get($shipment?->request, 'mail-direct', $russia);
+
+        return app(PochtaDeliveryService::class)->shipmentTypeName($mailType, $mailCategory, $direct !== $russia);
     }
 
     /** @return array{current_page: int, last_page: int, per_page: int, total: int} */

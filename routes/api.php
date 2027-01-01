@@ -1056,6 +1056,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::get('/{order}/cdek-delivery/barcode', [OrderViewController::class, 'cdekBarcode'])->name('cdek.barcode');
         Route::get('/{order}/pochta/shipment', [\App\Http\Controllers\Api\Admin\PochtaShipmentController::class, 'show'])->name('pochta.show');
         Route::post('/{order}/pochta/address-check', [\App\Http\Controllers\Api\Admin\PochtaShipmentController::class, 'checkAddress'])->name('pochta.address-check');
+        Route::get('/{order}/pochta/postamats', [\App\Http\Controllers\Api\Admin\PochtaShipmentController::class, 'postamats'])->name('pochta.postamats');
         Route::post('/{order}/pochta/tariff', [\App\Http\Controllers\Api\Admin\PochtaShipmentController::class, 'tariff'])->name('pochta.tariff');
         Route::post('/{order}/pochta/shipment', [\App\Http\Controllers\Api\Admin\PochtaShipmentController::class, 'store'])->name('pochta.store');
         Route::delete('/{order}/pochta/shipment', [\App\Http\Controllers\Api\Admin\PochtaShipmentController::class, 'destroy'])->name('pochta.destroy');

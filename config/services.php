@@ -131,30 +131,37 @@ return [
         // с email из POCHTA_TESTER_EMAILS (через запятую). Покупатель должен быть авторизован.
         'public' => (bool) env('POCHTA_PUBLIC', false),
         'testers' => array_values(array_filter(array_map('trim', explode(',', (string) env('POCHTA_TESTER_EMAILS', ''))))),
+        // «Тип отправления» в модуле отправки админки: один список для всех заказов, в этом порядке.
+        // scope: ru — по России, intl — за границу. to: address — до двери, office — отделение, postamat — почтомат;
+        // без to — как выбрал покупатель (отделение или адрес). code — значение в форме (у отделения и почтомата
+        // один mail_type). options — отметки, которые Почта принимает для вида (проверено вживую 8.12.2026 и 1.01.2027:
+        // уведомления о вручении не принимаются ни к одному, «Осторожно» — только к «Посылке», лёгкий возврат — не для почтомата).
+        'shipment_types' => [
+            ['code' => 'ONLINE_COURIER', 'mail_type' => 'ONLINE_COURIER', 'name' => 'Курьер', 'scope' => 'ru', 'to' => 'address', 'declared' => true, 'courier' => true, 'options' => ['sms', 'completeness', 'no_return']],
+            ['code' => 'POSTAMAT', 'mail_type' => 'ONLINE_PARCEL', 'name' => 'Постамат', 'scope' => 'ru', 'to' => 'postamat', 'declared' => true, 'combined' => true, 'options' => ['sms', 'completeness', 'no_return']],
+            ['code' => 'ONLINE_PARCEL', 'mail_type' => 'ONLINE_PARCEL', 'name' => 'Доставка в отделение почты', 'scope' => 'ru', 'to' => 'office', 'declared' => true, 'options' => ['sms', 'completeness', 'no_return', 'easy_return']],
+            ['code' => 'EMS_INTL', 'mail_type' => 'EMS', 'name' => 'Международный EMS', 'scope' => 'intl', 'to' => 'address', 'category' => 'ORDINARY'],
+            ['code' => 'POSTAL_PARCEL_INTL', 'mail_type' => 'POSTAL_PARCEL', 'name' => 'Международный отделение', 'scope' => 'intl', 'to' => 'address', 'category' => 'ORDINARY'],
+            ['code' => 'SMALL_PACKET', 'mail_type' => 'SMALL_PACKET', 'name' => 'Международный отделение, мелкий пакет', 'scope' => 'intl', 'to' => 'address', 'category' => 'ORDERED', 'max_mass' => 2000],
+            // Создать можно, только когда Почта подключит вид к точке сдачи (1.01.2027: UNAVAILABLE_MAIL_TYPE); до этого он в списке неактивен.
+            ['code' => 'ECOM_MARKETPLACE', 'mail_type' => 'ECOM_MARKETPLACE', 'name' => 'ЕКОМ Маркетплейс', 'scope' => 'ru', 'to' => 'office', 'declared' => true, 'point_data' => true, 'options' => []],
+            ['code' => 'POSTAL_PARCEL', 'mail_type' => 'POSTAL_PARCEL', 'name' => 'Посылка', 'scope' => 'ru', 'declared' => true, 'options' => ['sms', 'fragile', 'completeness', 'no_return', 'easy_return']],
+            ['code' => 'EMS', 'mail_type' => 'EMS', 'name' => 'EMS по России', 'scope' => 'ru', 'declared' => true, 'options' => ['sms', 'no_return', 'easy_return']],
+        ],
         'methods' => [
-            // `products` — то, что видит покупатель на сайте. `admin_products` — виды, которые менеджер может выбрать
-            // только в модуле отправки. `options` — отметки, которые Почта принимает для вида (проверено 8 декабря 2026:
-            // уведомления о вручении не принимаются ни к одному, «Осторожно» — только к обычной «Посылке»).
+            // `products` — виды, по которым доставку считает сайт (их видит покупатель). Виды для менеджера — ниже, shipment_types.
             'russian_post_office' => [
                 'delivery_type' => 'office',
                 'international' => false,
                 'products' => [
-                    ['mail_type' => 'ONLINE_PARCEL', 'name' => 'Посылка онлайн', 'declared' => true, 'options' => ['sms', 'completeness', 'no_return', 'easy_return']],
-                ],
-                'admin_products' => [
-                    ['mail_type' => 'POSTAL_PARCEL', 'name' => 'Посылка', 'declared' => true, 'options' => ['sms', 'fragile', 'completeness', 'no_return', 'easy_return']],
-                    ['mail_type' => 'EMS', 'name' => 'EMS', 'declared' => true, 'options' => ['sms', 'no_return', 'easy_return']],
+                    ['mail_type' => 'ONLINE_PARCEL', 'name' => 'Посылка онлайн', 'declared' => true],
                 ],
             ],
             'russian_post_courier' => [
                 'delivery_type' => 'courier',
                 'international' => false,
                 'products' => [
-                    ['mail_type' => 'ONLINE_COURIER', 'name' => 'Курьер онлайн', 'declared' => true, 'courier' => true, 'options' => ['sms', 'completeness', 'no_return']],
-                ],
-                'admin_products' => [
-                    ['mail_type' => 'POSTAL_PARCEL', 'name' => 'Посылка', 'declared' => true, 'options' => ['sms', 'fragile', 'completeness', 'no_return', 'easy_return']],
-                    ['mail_type' => 'EMS', 'name' => 'EMS', 'declared' => true, 'options' => ['sms', 'no_return', 'easy_return']],
+                    ['mail_type' => 'ONLINE_COURIER', 'name' => 'Курьер онлайн', 'declared' => true, 'courier' => true],
                 ],
             ],
             'international_pickup' => [

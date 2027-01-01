@@ -1141,7 +1141,8 @@ class PochtaShipmentTest extends TestCase
 
         foreach (['russian_post_office' => 'ONLINE_PARCEL', 'russian_post_courier' => 'ONLINE_COURIER'] as $code => $online) {
             $draft = $this->service()->draft($this->order($code));
-            $this->assertSame([$online, 'POSTAL_PARCEL', 'EMS'], array_column($draft['products'], 'mail_type'));
+            $active = array_values(array_filter($draft['products'], fn (array $type) => $type['disabled'] === null));
+            $this->assertSame(['ONLINE_COURIER', 'POSTAMAT', 'ONLINE_PARCEL', 'ECOM_MARKETPLACE', 'POSTAL_PARCEL', 'EMS'], array_column($active, 'mail_type'));
             $this->assertSame($online, $draft['mail_type'], 'По умолчанию остаётся вид, выбранный покупателем.');
 
             $checkout = app(PochtaDeliveryService::class)->calculateTariffs($code, ['index' => '630099', 'city' => 'Новосибирск', 'address' => 'Ленина, 1'], [['weight' => 80, 'quantity' => 1, 'price' => 1500]]);
@@ -1171,7 +1172,7 @@ class PochtaShipmentTest extends TestCase
             $this->service()->create($this->order(), $this->courierInput(['options' => ['fragile']]));
             $this->fail();
         } catch (PochtaShipmentException $exception) {
-            $this->assertStringContainsString('отметки подходят для «Курьер онлайн»', $exception->getMessage());
+            $this->assertStringContainsString('отметки подходят для «Курьер»', $exception->getMessage());
         }
         $this->assertEmpty($this->sentBodies('PUT', '/2.0/user/backlog'));
     }
@@ -1220,6 +1221,150 @@ class PochtaShipmentTest extends TestCase
         $this->service()->create($order, $this->courierInput());
 
         $this->assertFalse(\App\Models\PochtaHiddenOrder::where('order_id', $order->id)->exists());
+    }
+
+    // ------------------------------------------------------------------ типы отправления (1 января 2027)
+
+    /** Точка сдачи, к которой Почта подключила все виды, кроме ЕКОМ Маркетплейс: как в кабинете магазина. */
+    private function pointWithTypes(): array
+    {
+        return ['*/1.0/user-shipping-points' => Http::response([[
+            'enabled' => true, 'operator-postcode' => '188513', 'ops-address' => 'Разбегаево',
+            'available-mail-types' => ['ONLINE_PARCEL', 'ONLINE_COURIER', 'POSTAL_PARCEL', 'EMS', 'SMALL_PACKET'],
+        ]])];
+    }
+
+    public function test_every_order_sees_one_list_of_types_with_the_unsuitable_ones_disabled(): void
+    {
+        Http::fake($this->pointWithTypes());
+        $names = ['Курьер', 'Постамат', 'Доставка в отделение почты', 'Международный EMS', 'Международный отделение',
+            'Международный отделение, мелкий пакет', 'ЕКОМ Маркетплейс', 'Посылка', 'EMS по России'];
+
+        $russia = collect($this->service()->draft($this->order())['products']);
+        $this->assertSame($names, $russia->pluck('name')->all());
+        $this->assertSame(['Курьер', 'Постамат', 'Доставка в отделение почты', 'Посылка', 'EMS по России'], $russia->whereNull('disabled')->pluck('name')->values()->all());
+        $this->assertSame('только за границу', $russia->firstWhere('name', 'Международный EMS')['disabled']);
+        $this->assertSame('не подключён Почтой для точки сдачи 188513', $russia->firstWhere('name', 'ЕКОМ Маркетплейс')['disabled']);
+
+        $draft = $this->service()->draft($this->order('international_courier', address: ['country' => 'Молдова']));
+        $abroad = collect($draft['products']);
+        $this->assertSame($names, $abroad->pluck('name')->all());
+        $this->assertSame(['Международный EMS', 'Международный отделение', 'Международный отделение, мелкий пакет'], $abroad->whereNull('disabled')->pluck('name')->values()->all());
+        $this->assertSame('EMS_INTL', $draft['mail_type']);
+        $this->assertSame('только по России', $abroad->firstWhere('name', 'Курьер')['disabled']);
+    }
+
+    public function test_postamat_shipment_carries_the_locker_and_its_size(): void
+    {
+        $this->creatable();
+
+        $this->service()->create($this->order(), $this->courierInput([
+            'mail_type' => 'POSTAMAT', 'dimension_type' => 'M', 'options' => ['sms'], 'address' => ['index' => '990514'],
+        ]));
+
+        $payload = $this->sentBodies('PUT', '/2.0/user/backlog')[0][0];
+        $this->assertSame(['ONLINE_PARCEL', 'COMBINED_WITH_DECLARED_VALUE', 'DEMAND'], [$payload['mail-type'], $payload['mail-category'], $payload['address-type-to']]);
+        $this->assertSame(['delivery-point-index' => '990514'], $payload['ecom-data']);
+        $this->assertSame([990514, 'M', 1], [$payload['index-to'], $payload['dimension-type'], $payload['sms-notice-recipient']]);
+        // Улица и дом из заказа к почтомату не относятся.
+        $this->assertArrayNotHasKey('street-to', $payload);
+        $this->assertArrayNotHasKey('house-to', $payload);
+    }
+
+    public function test_postamat_must_be_chosen_first(): void
+    {
+        $this->creatable();
+
+        try {
+            $this->service()->create($this->order(), $this->courierInput(['mail_type' => 'POSTAMAT', 'address' => ['index' => '']]));
+            $this->fail();
+        } catch (PochtaShipmentException $exception) {
+            $this->assertStringContainsString('Выберите постамат', $exception->getMessage());
+        }
+        $this->assertEmpty($this->sentBodies('PUT', '/2.0/user/backlog'));
+    }
+
+    public function test_courier_order_can_be_sent_to_the_post_office_and_back(): void
+    {
+        $this->creatable();
+        $this->service()->create($this->order(), $this->courierInput(['mail_type' => 'ONLINE_PARCEL']));
+        $this->service()->create($this->order('russian_post_office'), $this->courierInput(['mail_type' => 'ONLINE_COURIER']));
+
+        [$office, $courier] = array_column($this->sentBodies('PUT', '/2.0/user/backlog'), 0);
+        $this->assertSame(['ONLINE_PARCEL', 'WITH_DECLARED_VALUE', 'DEMAND'], [$office['mail-type'], $office['mail-category'], $office['address-type-to']]);
+        $this->assertArrayNotHasKey('street-to', $office);
+        $this->assertSame(['ONLINE_COURIER', 'DEFAULT', 'Ленина'], [$courier['mail-type'], $courier['address-type-to'], $courier['street-to']]);
+    }
+
+    public function test_type_not_connected_to_the_shipping_point_is_refused_without_asking_pochta(): void
+    {
+        Http::fake($this->pointWithTypes() + ['*/1.0/backlog/search*' => Http::response([])]);
+
+        try {
+            $this->service()->create($this->order(), $this->courierInput(['mail_type' => 'ECOM_MARKETPLACE']));
+            $this->fail();
+        } catch (PochtaShipmentException $exception) {
+            $this->assertStringContainsString('не подключён Почтой', $exception->getMessage());
+        }
+        $this->assertEmpty($this->sentBodies('PUT', '/2.0/user/backlog'));
+    }
+
+    public function test_international_parcel_can_be_chosen_for_an_ems_order(): void
+    {
+        $this->creatable();
+
+        $this->service()->create($this->order('international_courier', address: ['country' => 'Германия']), $this->internationalInput(['mail_type' => 'POSTAL_PARCEL_INTL']));
+
+        $payload = $this->sentBodies('PUT', '/2.0/user/backlog')[0][0];
+        $this->assertSame(['POSTAL_PARCEL', 'ORDINARY'], [$payload['mail-type'], $payload['mail-category']]);
+        $this->assertArrayNotHasKey('with-goods', $payload);
+    }
+
+    public function test_row_tariff_for_a_postamat_uses_the_combined_category(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        Http::fake(['*/1.0/tariff' => Http::response(['total-rate' => 37400, 'total-vat' => 8228])]);
+        $order = $this->order();
+
+        $this->postJson("/api/orders/{$order->id}/pochta/tariff", ['mail_type' => 'POSTAMAT', 'mass' => 400, 'declared_value' => 1500, 'index' => '990514'])
+            ->assertOk()->assertJsonPath('tariff.price', 457);
+        Http::assertSent(fn (Request $request) => $request['mail-type'] === 'ONLINE_PARCEL' && $request['mail-category'] === 'COMBINED_WITH_DECLARED_VALUE' && $request['index-to'] === '990514');
+
+        $this->postJson("/api/orders/{$order->id}/pochta/tariff", ['mail_type' => 'POSTAMAT', 'mass' => 400])
+            ->assertStatus(422)->assertJsonPath('message', 'Выберите постамат: нажмите карандаш у получателя.');
+    }
+
+    public function test_postamats_near_the_address_are_listed_from_the_nearest(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $this->mock(\App\Services\Delivery\YandexDeliveryService::class)->shouldReceive('geocode')->with('Москва, Сретенка 1')->once()->andReturn([37.63, 55.77]);
+        $object = fn (string $index, string $type, int $distance) => ['postal-code' => $index, 'type-code' => $type, 'address-source' => 'Сретенский б-р, 5',
+            'settlement' => 'Москва', 'region' => 'Москва', 'latitude' => 55.7, 'longitude' => 37.6, 'distance' => $distance];
+        Http::fake(['*/postoffice/1.0/nearby*' => Http::response([$object('990514', 'ПОЧТОМАТ', 300), $object('101000', 'ГОПС', 400), $object('990600', 'ПОЧТОМАТ', 900)])]);
+        $order = $this->order();
+
+        $rows = $this->getJson("/api/orders/{$order->id}/pochta/postamats?near=".urlencode('Москва, Сретенка 1'))->assertOk()->json('postamats');
+
+        $this->assertSame(['990514', '990600'], array_column($rows, 'code'));
+        $this->assertSame(['Москва', 0.3], [$rows[0]['city'], $rows[0]['distance_km']]);
+    }
+
+    public function test_locker_size_is_the_smallest_that_fits_in_any_orientation(): void
+    {
+        $size = fn (float ...$sides) => PochtaDeliveryService::lockerSize(['length' => $sides[0], 'width' => $sides[1], 'height' => $sides[2]]);
+
+        $this->assertSame(['S', 'S', 'M', 'L', 'XL', null], [$size(26, 17, 8), $size(8, 26, 17), $size(30, 20, 15), $size(26, 21, 4), $size(50, 20, 20), $size(60, 10, 10)]);
+    }
+
+    public function test_created_rows_are_named_as_in_the_list(): void
+    {
+        $service = app(PochtaDeliveryService::class);
+
+        $this->assertSame('Постамат', $service->shipmentTypeName('ONLINE_PARCEL', 'COMBINED_WITH_DECLARED_VALUE'));
+        $this->assertSame('Доставка в отделение почты', $service->shipmentTypeName('ONLINE_PARCEL', 'WITH_DECLARED_VALUE'));
+        $this->assertSame('Международный EMS', $service->shipmentTypeName('EMS', 'ORDINARY', true));
+        $this->assertSame('EMS по России', $service->shipmentTypeName('EMS', 'WITH_DECLARED_VALUE'));
+        $this->assertSame('LETTER', $service->shipmentTypeName('LETTER', 'SIMPLE'));
     }
 
     public function test_documents_endpoint_returns_the_pdf(): void

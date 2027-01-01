@@ -82,16 +82,18 @@ class PochtaShipmentService
      * Точка сдачи аккаунта: индекс, который Почта ждёт в `postoffice-code`. Если индекс задан в настройках — он,
      * иначе первая действующая точка из личного кабинета (GET /1.0/user-shipping-points).
      *
-     * @return array{index: string, address: ?string}
+     * mail_types — виды, которые Почта подключила к точке сдачи (null — точка задана в настройках, список неизвестен).
+     *
+     * @return array{index: string, address: ?string, mail_types: ?array<int, string>}
      */
     public function shippingPoint(): array
     {
         $configured = preg_replace('/\D/', '', (string) $this->delivery->setting('index_from'));
         if ($configured !== '') {
-            return ['index' => $configured, 'address' => null];
+            return ['index' => $configured, 'address' => null, 'mail_types' => null];
         }
 
-        return Cache::remember('pochta:shipping-point', now()->addHour(), function () {
+        return Cache::remember('pochta:shipping-point:v2', now()->addHour(), function () {
             $result = $this->delivery->client()->request('GET', '/1.0/user-shipping-points');
             if (! $result['successful']) {
                 throw new PochtaShipmentException('Не удалось получить точку сдачи из личного кабинета Почты России.', 502);
@@ -103,8 +105,29 @@ class PochtaShipmentService
                 throw new PochtaShipmentException('В личном кабинете Почты России нет действующей точки сдачи.', 422);
             }
 
-            return ['index' => (string) $point['operator-postcode'], 'address' => $point['ops-address'] ?? null];
+            $types = array_values(array_filter((array) ($point['available-mail-types'] ?? [])));
+
+            return ['index' => (string) $point['operator-postcode'], 'address' => $point['ops-address'] ?? null, 'mail_types' => $types ?: null];
         });
+    }
+
+    /**
+     * Почему вид отправления нельзя выбрать для этого заказа, или null.
+     *
+     * @param  array<string, mixed>  $type
+     * @param  array{index: string, mail_types: ?array<int, string>}|null  $point
+     */
+    private function typeUnavailable(array $type, ?array $point): ?string
+    {
+        if (! $type['applies']) {
+            return $type['scope'] === 'intl' ? 'только за границу' : 'только по России';
+        }
+        $connected = $point['mail_types'] ?? null;
+        if ($connected && ! in_array($type['mail_type'], $connected, true)) {
+            return 'не подключён Почтой для точки сдачи '.$point['index'];
+        }
+
+        return null;
     }
 
     // ------------------------------------------------------------------ черновик отправления
@@ -129,9 +152,12 @@ class PochtaShipmentService
 
         $items = $this->parcelItems($order);
         $parcel = $this->delivery->parcel($items);
-        $products = $this->delivery->adminProducts($code);
-        $allowed = array_values(array_filter($products, fn (array $product) => ! isset($product['max_mass']) || $parcel['mass'] <= $product['max_mass']));
-        $chosen = collect($allowed)->firstWhere('mail_type', $delivery['tariff_code'] ?? null) ?? ($allowed[0] ?? $products[0] ?? null);
+        $products = $this->delivery->shipmentTypes($code);
+        // По умолчанию — вид, который выбрал покупатель; если его нет, первый подходящий по весу из видов этого способа.
+        $fits = fn (?array $product) => $product && (! isset($product['max_mass']) || $parcel['mass'] <= $product['max_mass']);
+        $candidates = collect([$delivery['tariff_code'] ?? null, ...array_column($method['products'] ?? [], 'mail_type')])
+            ->filter()->map(fn ($mailType) => $this->delivery->shipmentType($code, (string) $mailType))->filter()->values();
+        $chosen = $candidates->first($fits) ?? $candidates->first();
 
         $declared = ! $international && ($chosen['declared'] ?? false) ? $parcel['declared'] : 0;
 
@@ -149,14 +175,18 @@ class PochtaShipmentService
             'method_name' => $order->deliveryMethod?->name,
             'international' => $international,
             'delivery_type' => $method['delivery_type'] ?? null,
+            'to' => $chosen['to'] ?? null,
+            // mail_type здесь — значение для формы (код вида из shipment_types), а не код Почты.
             'products' => array_map(fn (array $product) => [
-                'mail_type' => $product['mail_type'],
+                'mail_type' => $product['code'],
                 'name' => $product['name'],
+                'to' => $product['to'],
                 'max_mass' => $product['max_mass'] ?? null,
                 'declared' => (bool) ($product['declared'] ?? false),
                 'options' => array_values($product['options'] ?? []),
             ], $products),
-            'mail_type' => $chosen['mail_type'] ?? null,
+            'mail_type' => $chosen['code'] ?? null,
+            'dimension_type' => PochtaDeliveryService::lockerSize($parcel['dimension']),
             'mass' => $parcel['mass'],
             'declared_value' => $declared > 0 ? round($declared / 100, 2) : 0,
             'recipient' => [
@@ -191,6 +221,11 @@ class PochtaShipmentService
                 $this->pointFailedAt = microtime(true);
                 $data['shipping_point'] = null;
             }
+        }
+
+        // Список один для всех заказов: что к этому не подходит, видно в нём с причиной, но не выбирается.
+        foreach ($products as $i => $product) {
+            $data['products'][$i]['disabled'] = $this->typeUnavailable($product, $data['shipping_point']);
         }
 
         return $data;
@@ -300,7 +335,12 @@ class PochtaShipmentService
                 throw new PochtaShipmentException('Для заказа уже создано отправление в Почте России.', 409);
             }
 
-            $payload = $this->buildPayload($order, $input, $this->shippingPoint()['index']);
+            $point = $this->shippingPoint();
+            $type = $this->delivery->shipmentType((string) $order->deliveryMethod?->code, (string) ($input['mail_type'] ?? ''));
+            if ($type && ($why = $this->typeUnavailable($type, $point))) {
+                throw new PochtaShipmentException('«'.$type['name'].'» '.$why.'. Выберите другой тип отправления.');
+            }
+            $payload = $this->buildPayload($order, $input, $point['index']);
 
             if ($found = $this->findInBacklog($payload['order-num'])) {
                 return ['shipment' => $this->store($order, $payload, $found, $userId), 'adopted' => true];
@@ -414,7 +454,7 @@ class PochtaShipmentService
         $international = (bool) ($method['international'] ?? false);
         $problems = [];
 
-        $product = collect($this->delivery->adminProducts((string) $order->deliveryMethod->code))->firstWhere('mail_type', (string) ($input['mail_type'] ?? ''));
+        $product = $this->delivery->shipmentType((string) $order->deliveryMethod->code, (string) ($input['mail_type'] ?? ''));
         if (! $product) {
             throw new PochtaShipmentException('Вид отправления не подходит для выбранного способа доставки.');
         }
@@ -460,7 +500,7 @@ class PochtaShipmentService
         $payload = [
             'order-num' => $this->orderNum($order),
             'mail-type' => $product['mail_type'],
-            'mail-category' => $withDeclared ? 'WITH_DECLARED_VALUE' : ($product['category'] ?? 'ORDINARY'),
+            'mail-category' => PochtaDeliveryService::mailCategory($product, $withDeclared),
             'mass' => $mass,
             'fragile' => false,
             'tariff-count' => 1,
@@ -510,9 +550,9 @@ class PochtaShipmentService
         } else {
             $index = preg_replace('/\D/', '', $clean('index'));
             if (strlen($index) !== 6) {
-                $problems[] = 'Укажите шестизначный почтовый индекс получателя.';
+                $problems[] = $product['to'] === 'postamat' ? 'Выберите постамат: нажмите карандаш у получателя.' : 'Укажите шестизначный почтовый индекс получателя.';
             }
-            $type = ($method['delivery_type'] ?? null) === 'office' ? 'DEMAND' : 'DEFAULT';
+            $type = $product['to'] === 'address' ? 'DEFAULT' : 'DEMAND';
             if ($type === 'DEFAULT' && ($clean('street') === '' || $clean('house') === '')) {
                 $problems[] = 'Для курьерской доставки нужны улица и дом: нажмите «Проверить адрес» или впишите их.';
             }
@@ -525,9 +565,19 @@ class PochtaShipmentService
                 'index-to' => (int) $index,
                 'address-type-to' => $type,
             ];
+            if ($product['to'] === 'postamat' || ($product['point_data'] ?? false)) {
+                // Почтомат Почта узнаёт по этому полю, а не по индексу, и требует размер ячейки.
+                $payload['ecom-data'] = ['delivery-point-index' => $index];
+                $size = (string) ($input['dimension_type'] ?? '') ?: PochtaDeliveryService::lockerSize($this->delivery->parcel($this->parcelItems($order))['dimension']);
+                if (! $size) {
+                    $problems[] = 'Посылка не входит ни в одну ячейку почтомата. Выберите размер ячейки вручную или другой тип отправления.';
+                }
+                $payload['dimension-type'] = $size;
+            }
         }
 
-        foreach (self::ADDRESS_PARTS as $part => $field) {
+        // До востребования и в почтомат улица и дом получателя не нужны: это адрес отделения или почтомата.
+        foreach (($payload['address-type-to'] === 'DEMAND' ? [] : self::ADDRESS_PARTS) as $part => $field) {
             if (! isset($payload[$field]) && $clean($part) !== '') {
                 $payload[$field] = $clean($part);
             }

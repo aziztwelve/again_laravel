@@ -28,10 +28,15 @@ class PochtaDeliveryService extends DeliveryService
     public const METHOD_CODES = ['russian_post_office', 'russian_post_courier', 'international_pickup', 'international_courier'];
 
     /**
-     * Куда можно адресовать посылку и получить тариф. Почтоматы и ППВЗ тарифный
-     * API аккаунта оценивает нулём (проверено 2026-11-25), поэтому в выбор не попадают.
+     * Куда можно адресовать обычную посылку и получить тариф. Почтоматы для неё API оценивает нулём: туда едет
+     * отдельная «комбинированная» категория, и выбирает почтомат пока только менеджер (см. postamats()).
      */
     private const OFFICE_TYPES = ['ГОПС', 'СОПС'];
+
+    private const POSTAMAT_TYPES = ['ПОЧТОМАТ'];
+
+    /** Сколько почтоматов показывать менеджеру: от ближайшего к адресу. */
+    private const MAX_POSTAMATS = 300;
 
     private const ADDRESS_QUALITY_OK = ['GOOD', 'POSTAL_BOX', 'ON_DEMAND'];
 
@@ -101,17 +106,75 @@ class PochtaDeliveryService extends DeliveryService
         'easy_return' => ['easy-return', true],
     ];
 
+    /** Ячейки почтомата, мм → см (справочник «Типоразмер» API). */
+    private const LOCKER_SIZES = ['S' => [26, 17, 8], 'M' => [30, 20, 15], 'L' => [40, 27, 18], 'XL' => [53, 26, 22]];
+
     /**
-     * Виды отправлений, доступные менеджеру в модуле отправки: те, что видит покупатель, плюс только админские.
-     * Расчёт доставки на сайте берёт одни `products`.
+     * Виды отправлений для менеджера (модуль отправки), весь список: `applies` — подходит ли вид этому способу
+     * доставки (по России или за границу), `to` — куда едет: address | office | postamat.
+     * Расчёт доставки на сайте сюда не ходит: он берёт `products` способа.
      *
      * @return array<int, array<string, mixed>>
      */
-    public function adminProducts(string $methodCode): array
+    public function shipmentTypes(string $methodCode): array
     {
-        $method = $this->settings['methods'][$methodCode] ?? [];
+        $method = $this->settings['methods'][$methodCode] ?? null;
+        if (! $method) {
+            return [];
+        }
+        $scope = ($method['international'] ?? false) ? 'intl' : 'ru';
+        $chosen = ($method['delivery_type'] ?? null) === 'office' ? 'office' : 'address';
 
-        return array_values(array_merge($method['products'] ?? [], $method['admin_products'] ?? []));
+        return array_map(
+            fn (array $type) => ['to' => $type['to'] ?? $chosen, 'applies' => $type['scope'] === $scope] + $type,
+            array_values($this->settings['shipment_types'] ?? []),
+        );
+    }
+
+    /**
+     * Вид отправления по значению из формы. Принимает и код Почты (mail_type): так он записан в доставке заказа.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function shipmentType(string $methodCode, string $code): ?array
+    {
+        $types = collect($this->shipmentTypes($methodCode))->where('applies', true);
+
+        return $types->firstWhere('code', $code) ?? $types->firstWhere('mail_type', $code);
+    }
+
+    /** Название вида для уже созданного отправления или партии: почтомат отличается от отделения только категорией. */
+    public function shipmentTypeName(?string $mailType, ?string $mailCategory, bool $international = false): string
+    {
+        $combined = str_starts_with((string) $mailCategory, 'COMBINED');
+        $type = collect($this->settings['shipment_types'] ?? [])->first(fn (array $type) => $type['mail_type'] === $mailType
+            && ($type['scope'] === 'intl') === $international
+            && (bool) ($type['combined'] ?? false) === $combined);
+
+        return (string) ($type['name'] ?? $mailType ?? '');
+    }
+
+    /** Категория отправления: в почтомат едут «комбинированные». */
+    public static function mailCategory(array $type, bool $declared): string
+    {
+        $category = $declared ? 'WITH_DECLARED_VALUE' : ($type['category'] ?? 'ORDINARY');
+
+        return ($type['combined'] ?? false) ? 'COMBINED_'.$category : $category;
+    }
+
+    /** Наименьшая ячейка почтомата, в которую входит посылка, или null, если не входит ни в одну. */
+    public static function lockerSize(array $dimension): ?string
+    {
+        $box = [(float) ($dimension['length'] ?? 0), (float) ($dimension['width'] ?? 0), (float) ($dimension['height'] ?? 0)];
+        rsort($box);
+        foreach (self::LOCKER_SIZES as $size => $sides) {
+            rsort($sides);
+            if ($box[0] <= $sides[0] && $box[1] <= $sides[1] && $box[2] <= $sides[2]) {
+                return $size;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -342,6 +405,50 @@ class PochtaDeliveryService extends DeliveryService
         return $offices;
     }
 
+    /**
+     * Почтоматы рядом с адресом получателя, от ближайшего (модуль отправки в админке).
+     *
+     * @return array<int, array<string, mixed>>
+     *
+     * @throws InvalidArgumentException адрес не нашли на карте
+     * @throws RuntimeException API Почты недоступен
+     */
+    public function postamats(string $near): array
+    {
+        if (! $this->enabled()) {
+            throw new RuntimeException('Интеграция Почты России не настроена.');
+        }
+        $position = trim($near) !== '' ? app(YandexDeliveryService::class)->geocode($near) : null;
+        if (! $position) {
+            throw new InvalidArgumentException('Не нашли этот адрес на карте. Укажите город и улицу.');
+        }
+        [$longitude, $latitude] = $position;
+
+        $key = sprintf('pochta:postamats:%.3f:%.3f', $latitude, $longitude);
+        if (($cached = Cache::get($key)) !== null) {
+            return $cached;
+        }
+
+        $found = [];
+        foreach ([15, self::SEARCH_RADII[0]] as $radius) {
+            $result = $this->client->request('GET', '/postoffice/1.0/nearby', query: [
+                'latitude' => $latitude, 'longitude' => $longitude, 'top' => self::NEARBY_TOP, 'filter' => 'ALL', 'search-radius' => $radius,
+            ]);
+            if (! $result['successful']) {
+                throw new RuntimeException('Не удалось получить список почтоматов Почты России.');
+            }
+            $found = $this->mapOffices((array) $result['data'], self::MAX_POSTAMATS, self::POSTAMAT_TYPES);
+            if ($found) {
+                break;
+            }
+        }
+        if ($found) {
+            Cache::put($key, $found, now()->addHours(6));
+        }
+
+        return $found;
+    }
+
     /** Индекс по адресу (нормализация Почты) или null, если адрес не распознан уверенно. */
     public function normalizeIndex(string $city, string $address): ?string
     {
@@ -521,7 +628,7 @@ class PochtaDeliveryService extends DeliveryService
     public function quoteProduct(string $methodCode, string $mailType, array $parcel, array $destination, array $options = []): ?array
     {
         $method = $this->settings['methods'][$methodCode] ?? null;
-        $product = collect($this->adminProducts($methodCode))->firstWhere('mail_type', $mailType);
+        $product = $this->shipmentType($methodCode, $mailType);
         if (! $method || ! $product) {
             throw new InvalidArgumentException('Вид отправления не подходит для способа доставки.');
         }
@@ -538,7 +645,7 @@ class PochtaDeliveryService extends DeliveryService
         } else {
             $index = preg_replace('/\D/', '', (string) ($destination['index'] ?? ''));
             if (strlen($index) !== 6) {
-                throw new InvalidArgumentException('Для расчёта нужен шестизначный индекс получателя.');
+                throw new InvalidArgumentException($product['to'] === 'postamat' ? 'Выберите постамат: нажмите карандаш у получателя.' : 'Для расчёта нужен шестизначный индекс получателя.');
             }
             $target = ['index-to' => $index];
         }
@@ -575,7 +682,7 @@ class PochtaDeliveryService extends DeliveryService
 
         $payload = $target + [
             'mail-type' => $product['mail_type'],
-            'mail-category' => $declared ? 'WITH_DECLARED_VALUE' : ($product['category'] ?? 'ORDINARY'),
+            'mail-category' => self::mailCategory($product, $declared),
             'mass' => $parcel['mass'],
             'dimension' => $parcel['dimension'],
         ];
@@ -664,11 +771,11 @@ class PochtaDeliveryService extends DeliveryService
         return $this->mapOffices($offices, $limit);
     }
 
-    private function mapOffices(array $raw, int $limit): array
+    private function mapOffices(array $raw, int $limit, array $types = self::OFFICE_TYPES): array
     {
         $offices = [];
         foreach ($raw as $office) {
-            if (! in_array($office['type-code'] ?? null, self::OFFICE_TYPES, true)
+            if (! in_array($office['type-code'] ?? null, $types, true)
                 || ($office['is-closed'] ?? false) || ($office['is-temporary-closed'] ?? false) || ($office['is-private-category'] ?? false)
                 || ! filled($office['postal-code'] ?? null) || ! isset($office['latitude'], $office['longitude'])) {
                 continue;
@@ -686,7 +793,7 @@ class PochtaDeliveryService extends DeliveryService
                 // Расстояние API отдаёт в метрах.
                 'distance_km' => isset($office['distance']) ? round($office['distance'] / 1000, 1) : null,
                 'hours' => $this->hours((array) ($office['working-hours'] ?? [])),
-            ];
+            ] + ($types === self::POSTAMAT_TYPES ? ['city' => trim((string) ($office['settlement'] ?? '')), 'region' => trim((string) ($office['region'] ?? ''))] : []);
             if (count($offices) >= $limit) {
                 break;
             }
