@@ -39,7 +39,7 @@ class GiftCardEmailTest extends TestCase
     {
         $html = app(GiftCardMessageBuilder::class)->buildEmailHtml($this->card());
 
-        $this->assertStringContainsString('href="https://wa.me/79213828888"', $html);
+        $this->assertStringContainsString('href="https://wa.me/79991178888"', $html);
         $this->assertStringContainsString('href="https://t.me/again8help_bot"', $html);
         $this->assertStringContainsString('href="https://max.ru/'.config('services.messenger_deeplinks.max_bot').'"', $html);
         $this->assertStringContainsString('href="'.rtrim(config('app.frontend_url'), '/').'"', $html);

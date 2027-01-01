@@ -3,6 +3,7 @@
 namespace App\Services\Notifications;
 
 use App\Models\GiftCard\GiftCard;
+use App\Support\EmailBranding;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Number;
 
@@ -27,7 +28,7 @@ class GiftCardMessageBuilder
             'imageUrl' => $this->certificateImageUrl($nominal),
             'shopUrl' => rtrim((string) config('app.frontend_url'), '/'),
             'supportLinks' => [
-                ['label' => 'Написать в поддержку на WhatsApp', 'url' => 'https://wa.me/79213828888'],
+                ['label' => 'Написать в поддержку на WhatsApp', 'url' => EmailBranding::WHATSAPP_URL],
                 ['label' => 'Написать в поддержку в Telegram', 'url' => 'https://t.me/again8help_bot'],
                 ['label' => 'Написать в поддержку в MAX', 'url' => 'https://max.ru/' . config('services.messenger_deeplinks.max_bot')],
             ],
