@@ -14,6 +14,8 @@ use Illuminate\Support\Str;
 
 class TaskController extends Controller
 {
+    private const COMPLETED_STATUS = 'Завершено';
+
     public function index()
     {
         $filters = [
@@ -221,6 +223,14 @@ class TaskController extends Controller
 
         // Обновляем основные поля
         $task->fill($validated);
+
+        // Отметка о выполнении следует за статусом: выбрали «Завершено» — задача выполнена, вернули
+        // в другой статус — снова открыта. Иначе статус и отметка в списке расходятся.
+        if ($task->isDirty('status_id')) {
+            $isDone = TaskStatus::whereKey($task->status_id)->value('name') === self::COMPLETED_STATUS;
+            $task->completed_at = $isDone ? ($task->completed_at ?? now()) : null;
+        }
+
         $task->save();
 
         // Синхронизируем метки, если поле пришло (даже пустой массив — значит снять все метки)
@@ -242,9 +252,9 @@ class TaskController extends Controller
     {
         // Находим или создаём статус "Завершено"
         $status = TaskStatus::firstOrCreate(
-            ['name' => 'Завершено'],
+            ['name' => self::COMPLETED_STATUS],
             [
-                'slug' => Str::slug('Завершено'), // обязательное поле
+                'slug' => Str::slug(self::COMPLETED_STATUS), // обязательное поле
                 'order' => 99,
                 'color' => '#22c55e',             // можно дефолтный цвет
                 'is_default' => false,
