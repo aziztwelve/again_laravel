@@ -260,7 +260,7 @@ class PochtaDeliveryService extends DeliveryService
                 $lastError = $row['error'];
                 continue;
             }
-            $tariffs[] = $row;
+            $tariffs[] = $this->forCustomer($row);
         }
 
         if (! $tariffs) {
@@ -273,6 +273,34 @@ class PochtaDeliveryService extends DeliveryService
         usort($tariffs, fn (array $left, array $right) => $left['price'] <=> $right['price']);
 
         return $tariffs;
+    }
+
+    /** Настройки цены и срока для покупателя. @return array{extra_days: int, vat_percent: float} */
+    public function checkoutSettings(): array
+    {
+        return [
+            'extra_days' => max(0, (int) $this->setting('checkout.extra_days', 0)),
+            'vat_percent' => max(0.0, (float) $this->setting('checkout.vat_percent', 0)),
+        ];
+    }
+
+    /**
+     * Тариф Почты → цена и срок для покупателя: + НДС магазина, вверх до целого рубля, + дни на отправку.
+     * В модуле отправки менеджер видит тариф Почты без этих надбавок: столько магазин и заплатит.
+     */
+    private function forCustomer(array $row): array
+    {
+        ['extra_days' => $days, 'vat_percent' => $vat] = $this->checkoutSettings();
+        if ($vat > 0 && isset($row['kopecks'])) {
+            // Сначала до целой копейки: иначе 100 ₽ + 5 % из-за дробной арифметики стали бы 106 ₽.
+            $row['price'] = (float) ceil(round($row['kopecks'] * (100 + $vat) / 100) / 100);
+        }
+        if ($days > 0 && $row['period']['max'] > 0) {
+            $row['period'] = ['min' => $row['period']['min'] + $days, 'max' => $row['period']['max'] + $days];
+        }
+        unset($row['kopecks']);
+
+        return $row;
     }
 
     /**
@@ -709,7 +737,7 @@ class PochtaDeliveryService extends DeliveryService
      */
     private function tariff(array $product, array $payload): ?array
     {
-        $key = 'pochta:tariff:'.sha1(json_encode($payload));
+        $key = 'pochta:tariff:v2:'.sha1(json_encode($payload));
         $minutes = (int) ($this->settings['tariff_cache_minutes'] ?? 10);
         if ($minutes > 0 && ($cached = Cache::get($key)) !== null) {
             return $cached ?: null;
@@ -748,6 +776,7 @@ class PochtaDeliveryService extends DeliveryService
             'delivery_mode' => ($product['courier'] ?? false) ? 'courier' : 'office',
             // Целые рубли, округление вверх: карточка тарифа и строка «Доставка» в итогах показывают одно число.
             'price' => (float) ceil($kopecks / 100),
+            'kopecks' => $kopecks,
             'currency' => 'RUB',
             'period' => ['min' => $min, 'max' => $max],
         ];

@@ -1367,6 +1367,195 @@ class PochtaShipmentTest extends TestCase
         $this->assertSame('LETTER', $service->shipmentTypeName('LETTER', 'SIMPLE'));
     }
 
+    // ------------------------------------------------------------------ статусы и трек из кабинета, цена и срок (1 января 2027)
+
+    /** Отправление в партии, как его отдаёт GET /1.0/shipment/{id}. */
+    private function remote(int $id, array $info): void
+    {
+        Http::fake(['*/1.0/shipment/'.$id => Http::response($info + ['id' => $id, 'barcode' => '80200000000'.$id, 'batch-name' => '5'.$id, 'batch-status' => 'CREATED', 'mail-type' => 'ONLINE_COURIER'])]);
+    }
+
+    public function test_batch_formed_in_the_pochta_cabinet_comes_back_to_the_admin(): void
+    {
+        $order = $this->order();
+        $shipment = $this->created($order, 101);
+        $this->assertSame('new', $shipment->fresh()->post_status);
+        $this->remote(101, []);
+
+        $this->service()->syncShipment($shipment);
+
+        $shipment->refresh();
+        $this->assertSame(['in_batch', 'to_handover', '5101', '80200000000101'], [$shipment->state, $shipment->post_status, $shipment->batch_name, $shipment->barcode]);
+        $this->assertSame('CREATED', PochtaBatch::where('name', '5101')->value('status'));
+        $this->assertSame(OrderStatus::PROCESSING, $order->fresh()->status);
+        $this->assertTrue($order->history()->where('description', 'like', '%«К сдаче». Трек 80200000000101%')->exists());
+    }
+
+    public function test_batch_handed_over_in_the_cabinet_gives_the_order_its_track_and_ships_it(): void
+    {
+        $order = $this->order();
+        $shipment = $this->created($order, 102);
+        $this->remote(102, ['batch-status' => 'SENT', 'human-operation-name' => 'Покинуло место приёма', 'last-oper-type' => 'PROCESSING', 'last-oper-attr' => 'LEFT_ACCEPTANCE', 'last-oper-date' => '2026-12-30T10:00:00.000Z']);
+
+        $this->service()->syncShipment($shipment);
+
+        $this->assertSame(['shipped', 'in_transit', 'Покинуло место приёма'], [$shipment->refresh()->state, $shipment->post_status, $shipment->post_operation]);
+        $this->assertSame(OrderStatus::SHIPPED, $order->fresh()->status);
+        $this->assertSame('80200000000102', $order->fresh()->legacy_meta['russian_post_tracking_number']);
+    }
+
+    /** @return array<string, array{0: array<string, mixed>, 1: string, 2: bool}> */
+    public static function cabinetSections(): array
+    {
+        $sent = ['batch-status' => 'SENT'];
+
+        return [
+            'декларирование' => [['customs-declaration' => ['status' => 'IN_PROGRESS']], 'declaring', false],
+            'декларация отклонена' => [['customs-declaration' => ['status' => 'REJECTED']], 'declaring', false],
+            'декларация не отправлялась' => [['customs-declaration' => ['status' => 'NEW']], 'to_handover', false],
+            'принимают в отделении' => [['batch-status' => 'FROZEN'], 'to_handover', false],
+            'только номер зарегистрирован' => [['last-oper-type' => 'REGISTERING', 'last-oper-attr' => 'ID_ASSIGNED', 'human-operation-name' => 'Присвоен трек-номер'], 'to_handover', false],
+            'в пути' => [$sent + ['last-oper-type' => 'PROCESSING', 'human-operation-name' => 'Сортировка'], 'in_transit', false],
+            'неудачная попытка' => [$sent + ['last-oper-type' => 'TRYING', 'human-operation-name' => 'Неудачная попытка вручения'], 'in_transit', false],
+            'возврат' => [$sent + ['last-oper-type' => 'RETURNING', 'human-operation-name' => 'Возврат отправителю'], 'returning', false],
+            'вернулось' => [$sent + ['last-oper-type' => 'GIVING', 'last-oper-attr' => 'GIVING_SENDER', 'human-operation-name' => 'Получено отправителем'], 'returning', true],
+            'вернулось, другой код' => [$sent + ['last-oper-type' => 'ACCEPTING', 'last-oper-attr' => 'FOREIGN_ACCEPTING', 'human-operation-name' => 'Получено отправителем'], 'returning', true],
+            'вручено' => [$sent + ['last-oper-type' => 'GIVING', 'last-oper-attr' => 'GIVING_RECIPIENT', 'human-operation-name' => 'Получено адресатом'], 'delivered', true],
+            'вручено, другой код' => [$sent + ['last-oper-type' => 'ACCEPTING', 'last-oper-attr' => 'FOREIGN_ACCEPTING', 'human-operation-name' => 'Получено'], 'delivered', true],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('cabinetSections')]
+    public function test_status_matches_the_section_of_the_pochta_cabinet(array $info, string $status, bool $finished): void
+    {
+        $shipment = $this->created($this->order(), 103);
+        $this->remote(103, $info);
+
+        $this->service()->syncShipment($shipment);
+
+        $this->assertSame([$status, $finished], [$shipment->refresh()->post_status, $shipment->tracking_finished_at !== null]);
+    }
+
+    public function test_return_stays_a_return_on_its_way_back(): void
+    {
+        $shipment = $this->created($this->order(), 104);
+        $shipment->update(['state' => 'shipped', 'post_status' => 'returning', 'shipped_at' => now()->subDays(20)]);
+        $this->remote(104, ['batch-status' => 'SENT', 'last-oper-type' => 'PROCESSING', 'human-operation-name' => 'Сортировка']);
+
+        $this->service()->syncShipment($shipment);
+
+        $this->assertSame('returning', $shipment->refresh()->post_status);
+    }
+
+    public function test_parcel_without_movement_two_days_after_acceptance_is_not_accepted(): void
+    {
+        $fresh = $this->created($this->order(), 105);
+        $fresh->update(['state' => 'shipped', 'shipped_at' => now()->subDay()]);
+        $stuck = $this->created($this->order(), 106);
+        $stuck->update(['state' => 'shipped', 'shipped_at' => now()->subDays(3)]);
+        $this->remote(105, ['batch-status' => 'ACCEPTED']);
+        $this->remote(106, ['batch-status' => 'ACCEPTED']);
+
+        $this->service()->syncShipment($fresh);
+        $this->service()->syncShipment($stuck);
+
+        $this->assertSame(['in_transit', 'not_accepted'], [$fresh->refresh()->post_status, $stuck->refresh()->post_status]);
+    }
+
+    public function test_shipment_returned_to_new_or_deleted_in_the_cabinet(): void
+    {
+        $back = $this->created($this->order(), 107);
+        $back->update(['state' => 'in_batch', 'batch_name' => '77']);
+        $gone = $this->created($this->order(), 108);
+        $unknown = $this->created($this->order(), 109);
+        Http::fake([
+            '*/1.0/shipment/*' => Http::response([], 404),
+            '*/1.0/backlog/107' => Http::response(['id' => 107, 'barcode' => '80200000000107']),
+            '*/1.0/backlog/108' => Http::response(['code' => '1001', 'sub-code' => 'RESOURCE_NOT_FOUND'], 404),
+            '*/1.0/backlog/109' => Http::response('', 500),
+        ]);
+
+        foreach ([$back, $gone, $unknown] as $shipment) {
+            $this->service()->syncShipment($shipment);
+        }
+
+        $this->assertSame(['created', 'new', null], [$back->refresh()->state, $back->post_status, $back->batch_name]);
+        $this->assertSame('deleted', $gone->refresh()->state);
+        $this->assertSame('created', $unknown->refresh()->state, 'Сбой Почты — не повод считать отправление удалённым.');
+    }
+
+    public function test_schedule_skips_finished_and_recently_checked_shipments(): void
+    {
+        $done = $this->created($this->order(), 110);
+        $done->update(['state' => 'shipped', 'post_status' => 'delivered', 'tracking_finished_at' => now()]);
+        $recent = $this->created($this->order(), 111);
+        $recent->update(['state' => 'shipped', 'tracked_at' => now()->subHour()]);
+        $due = $this->created($this->order(), 112);
+        $this->remote(112, []);
+
+        $this->assertSame(['checked' => 1, 'changed' => 1], $this->service()->syncShipments());
+        $this->assertSame('to_handover', $due->refresh()->post_status);
+    }
+
+    public function test_order_sent_by_hand_in_the_cabinet_is_found_by_its_number(): void
+    {
+        $order = $this->order('russian_post_courier', ['status' => 'shipped']);
+        $twice = $this->order();
+        $row = fn (int $id, Order $order) => ['id' => $id, 'order-num' => (string) $order->order_number, 'barcode' => '80200000000'.$id, 'batch-name' => '5'.$id, 'batch-status' => 'SENT',
+            'mail-type' => 'POSTAL_PARCEL', 'mail-category' => 'WITH_DECLARED_VALUE', 'mass' => 500, 'last-oper-type' => 'PROCESSING', 'human-operation-name' => 'Сортировка'];
+        Http::fake(fn (Request $request) => match (true) {
+            str_contains($request->url(), '/shipment/search') && str_contains(urldecode($request->url()), (string) $order->order_number) => Http::response([$row(201, $order)]),
+            str_contains($request->url(), '/shipment/search') && str_contains(urldecode($request->url()), (string) $twice->order_number) => Http::response([$row(202, $twice), $row(203, $twice)]),
+            str_ends_with($request->url(), '/1.0/shipment/201') => Http::response($row(201, $order)),
+            default => Http::response([]),
+        });
+
+        $this->service()->adoptFromCabinet();
+
+        $shipment = PochtaShipment::where('order_id', $order->id)->firstOrFail();
+        $this->assertSame(['shipped', 'in_transit', '80200000000201'], [$shipment->state, $shipment->post_status, $shipment->barcode]);
+        $this->assertSame('80200000000201', $order->fresh()->legacy_meta['russian_post_tracking_number']);
+        $this->assertFalse(PochtaShipment::where('order_id', $twice->id)->exists(), 'Два отправления с одним номером: не угадываем.');
+    }
+
+    public function test_statuses_tab_counts_sections_and_the_order_card_shows_the_track(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $order = $this->order();
+        $shipment = $this->created($order, 120);
+        $shipment->update(['state' => 'in_batch', 'barcode' => '80200000000120', 'batch_name' => '5120']);
+
+        $data = $this->getJson('/api/pochta/shipments?tab=statuses&status=to_handover')->assertOk()->json();
+        $this->assertSame(['Новые', 'На декларировании', 'К сдаче', 'Не принятые', 'В пути', 'Возвраты', 'Вручены'], array_column($data['statuses'], 'label'));
+        $this->assertSame('К сдаче', collect($data['rows'])->firstWhere('order_id', $order->id)['post_status_label']);
+        $this->assertNull(collect($this->getJson('/api/pochta/shipments?tab=statuses&status=returning')->json('rows'))->firstWhere('order_id', $order->id));
+
+        $this->getJson("/api/orders/{$order->id}/view")->assertOk()
+            ->assertJsonPath('pochta_shipment.barcode', '80200000000120')->assertJsonPath('pochta_shipment.post_status_label', 'К сдаче');
+        $this->getJson("/api/orders/{$this->order()->id}/view")->assertOk()->assertJsonPath('pochta_shipment', null);
+    }
+
+    public function test_checkout_price_and_term_follow_the_settings_while_the_module_shows_the_raw_tariff(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        // 648,86 ₽ и 11–12 дней; 100 ₽ + 5 % должны дать ровно 105 ₽, а не 106.
+        Http::fake(['*/1.0/tariff' => Http::sequence()->push(['total-rate' => 53185, 'total-vat' => 11701, 'delivery-time' => ['min-days' => 11, 'max-days' => 12]])->push(['total-rate' => 10000, 'total-vat' => 0, 'delivery-time' => ['max-days' => 3]])]);
+        $quote = fn (int $mass) => (new PochtaDeliveryService())->calculateTariffs('russian_post_office', ['index' => '630099'], [['weight' => $mass / 1000, 'quantity' => 1, 'price' => 1500]])[0];
+
+        $plain = $quote(400);
+        $this->assertSame([649.0, ['min' => 11, 'max' => 12]], [$plain['price'], $plain['period']]);
+        $this->assertArrayNotHasKey('kopecks', $plain);
+
+        $this->postJson('/api/pochta/settings', ['extra_days' => 2, 'vat_percent' => 5])->assertOk()->assertJsonPath('settings.extra_days', 2);
+        $this->assertSame([682.0, ['min' => 13, 'max' => 14]], [$quote(400)['price'], $quote(400)['period']], '648,86 × 1,05 = 681,30 → 682');
+        $this->assertSame([105.0, ['min' => 5, 'max' => 5]], [$quote(900)['price'], $quote(900)['period']]);
+
+        $order = $this->order('russian_post_office');
+        $this->app->forgetInstance(PochtaDeliveryService::class);
+        $this->assertSame([2, 5], array_values($this->getJson('/api/pochta/settings')->json('settings')));
+        $this->postJson('/api/pochta/settings', ['extra_days' => 99, 'vat_percent' => 5])->assertStatus(422);
+    }
+
     public function test_documents_endpoint_returns_the_pdf(): void
     {
         Sanctum::actingAs(User::factory()->create());

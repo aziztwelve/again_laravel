@@ -3,6 +3,7 @@
 namespace App\Services\Delivery\Pochta;
 
 use App\Enums\OrderStatus;
+use App\Enums\PaymentStatus;
 use App\Jobs\PushOrderTracksToMoySkladJob;
 use App\Models\Country;
 use App\Models\Order;
@@ -12,6 +13,7 @@ use App\Models\PochtaShipment;
 use App\Services\Delivery\Cdek\CdekParcel;
 use App\Services\Delivery\PochtaDeliveryService;
 use App\Services\Order\OrderCreationService;
+use App\Services\Order\OrderHistoryService;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -953,6 +955,211 @@ class PochtaShipmentService
         }
 
         return $count;
+    }
+
+    // ------------------------------------------------------------------ статусы и трек из кабинета Почты
+
+    /** Сколько дней после приёма партии ждём первую операцию трекинга, прежде чем считать посылку не принятой. */
+    private const ACCEPTANCE_DAYS = 2;
+
+    /**
+     * Обновляет отправления, которые ещё в движении: до сдачи — каждый запуск, в пути — раз в три часа.
+     * Партию чаще всего отправляют в кабинете Почты, поэтому спрашиваем о каждом отправлении, а не только о своих партиях.
+     *
+     * @return array{checked: int, changed: int}
+     */
+    public function syncShipments(int $limit = 150, bool $force = false): array
+    {
+        $result = ['checked' => 0, 'changed' => 0];
+        PochtaShipment::query()->active()
+            ->whereNull('tracking_finished_at')->whereNotNull('backlog_id')
+            ->where('created_at', '>=', now()->subDays(180))
+            ->when(! $force, fn ($query) => $query->where(fn ($query) => $query
+                ->where('state', '!=', PochtaShipment::SHIPPED)
+                ->orWhereNull('tracked_at')
+                ->orWhere('tracked_at', '<', now()->subHours(3))))
+            ->orderByRaw('tracked_at is not null, tracked_at')
+            ->limit($limit)->get()
+            ->each(function (PochtaShipment $shipment) use (&$result) {
+                try {
+                    $before = [$shipment->state, $shipment->post_status, $shipment->barcode];
+                    $this->syncShipment($shipment);
+                    $result['checked']++;
+                    $result['changed'] += $before !== [$shipment->state, $shipment->post_status, $shipment->barcode] ? 1 : 0;
+                } catch (Throwable $exception) {
+                    Log::warning('Pochta: отправление не обновлено', ['shipment_id' => $shipment->id, 'error' => $exception->getMessage()]);
+                }
+            });
+
+        return $result;
+    }
+
+    /** Состояние одного отправления из Почты: партия, трек, раздел кабинета и последняя операция. */
+    public function syncShipment(PochtaShipment $shipment): PochtaShipment
+    {
+        $client = $this->delivery->client();
+        $found = $client->request('GET', '/1.0/shipment/'.$shipment->backlog_id);
+
+        if ($found['status'] === 404) {
+            $backlog = $client->request('GET', '/1.0/backlog/'.$shipment->backlog_id);
+            if ($backlog['successful']) {
+                // В «Новых»: партию не собирали или заказ вернули из неё в кабинете.
+                $this->applyPostStatus($shipment, ['status' => 'new', 'operation' => null, 'at' => null, 'finished' => false], [
+                    'state' => PochtaShipment::CREATED, 'batch_name' => null,
+                    'barcode' => filled($backlog['data']['barcode'] ?? null) ? (string) $backlog['data']['barcode'] : $shipment->barcode,
+                ]);
+            } elseif ($backlog['status'] === 404 && ($backlog['data']['sub-code'] ?? null) === 'RESOURCE_NOT_FOUND' && $shipment->state !== PochtaShipment::SHIPPED) {
+                $shipment->update(['state' => PochtaShipment::DELETED, 'tracked_at' => now(), 'last_error' => 'Удалено в кабинете Почты.']);
+                $this->noteOnOrder($shipment, 'Почта России: отправление удалено в кабинете Почты.');
+            }
+
+            return $shipment;
+        }
+        if (! $found['successful'] || ! is_array($found['data']) || $found['data'] === []) {
+            throw new PochtaShipmentException($this->failureText($found, 'Почта России не вернула отправление.'), 502);
+        }
+
+        $info = $found['data'];
+        $changes = filled($info['barcode'] ?? null) ? ['barcode' => (string) $info['barcode']] : [];
+        $batch = null;
+        if (filled($info['batch-name'] ?? null)) {
+            // Партию могли собрать в кабинете: заводим её у себя, чтобы она была и на вкладке «Партии».
+            $batch = PochtaBatch::query()->firstOrCreate(['name' => (string) $info['batch-name']], [
+                'mail_type' => $info['mail-type'] ?? null, 'mail_category' => $info['mail-category'] ?? null,
+                'shipments_count' => 1, 'status' => $info['batch-status'] ?? 'CREATED',
+            ]);
+            if (filled($info['batch-status'] ?? null) && $batch->status !== $info['batch-status']) {
+                $batch->update(['status' => $info['batch-status'], 'synced_at' => now()]);
+            }
+            $changes['batch_name'] = $batch->name;
+            if ($shipment->state === PochtaShipment::CREATED) {
+                $changes['state'] = PochtaShipment::IN_BATCH;
+            }
+        }
+
+        $status = $this->postStatus($info, $shipment);
+        $this->applyPostStatus($shipment, $status, $changes);
+
+        if ($batch?->isHandedOver() && $shipment->state === PochtaShipment::IN_BATCH && filled($shipment->barcode)) {
+            $this->markShipped($shipment);
+            $shipment->refresh()->update(['post_status' => $status['status']]);
+        }
+
+        return $shipment;
+    }
+
+    /**
+     * Раздел кабинета Почты по данным отправления в партии.
+     *
+     * @param  array<string, mixed>  $info  ответ GET /1.0/shipment/{id}
+     * @return array{status: string, operation: ?string, at: ?string, finished: bool}
+     */
+    private function postStatus(array $info, PochtaShipment $shipment): array
+    {
+        $type = (string) ($info['last-oper-type'] ?? '');
+        $attribute = (string) ($info['last-oper-attr'] ?? '');
+        $operation = trim((string) ($info['human-operation-name'] ?? '')) ?: null;
+        $row = fn (string $status, ?string $text, bool $finished = false) => ['status' => $status, 'operation' => $text, 'at' => $info['last-oper-date'] ?? null, 'finished' => $finished];
+
+        // Регистрация номера движением не считается: посылка ещё у нас.
+        if (($type !== '' || $operation) && ! in_array($type, ['REGISTERING', 'UNKNOWN'], true)) {
+            $received = $type === 'GIVING' || preg_match('/^(получено|вручен)/iu', (string) $operation);
+            if (str_starts_with($attribute, 'GIVING_SENDER') || preg_match('/^(получено|вручен\S*) отправител/iu', (string) $operation)) {
+                return $row('returning', $operation ?? 'Вернулось отправителю', true);
+            }
+            // После «Возврата» идут обычные операции обратной дороги: посылка остаётся возвратом.
+            if ($type === 'RETURNING' || ($shipment->post_status === 'returning' && ! preg_match('/адресат/iu', (string) $operation))) {
+                return $row('returning', $operation ?? 'Возврат', (bool) $received);
+            }
+
+            return $received ? $row('delivered', $operation ?? 'Вручено', true) : $row('in_transit', $operation);
+        }
+
+        if (! in_array($info['batch-status'] ?? null, PochtaBatch::HANDED_OVER, true)) {
+            return match ($info['customs-declaration']['status'] ?? null) {
+                'TRANSIT', 'IN_PROGRESS' => $row('declaring', 'Декларация на рассмотрении'),
+                'REJECTED', 'ILLEGAL_DATA', 'FTS_ERROR' => $row('declaring', 'Декларация не прошла: проверьте её в кабинете Почты'),
+                default => $row('to_handover', null),
+            };
+        }
+
+        return $shipment->shipped_at?->lt(now()->subDays(self::ACCEPTANCE_DAYS))
+            ? $row('not_accepted', 'Партию приняли, а движения этой посылки нет. Проверьте её в кабинете Почты')
+            : $row('in_transit', 'Партия принята в отделении');
+    }
+
+    /** @param  array<string, mixed>  $changes */
+    private function applyPostStatus(PochtaShipment $shipment, array $status, array $changes = []): void
+    {
+        $before = $shipment->post_status;
+        $shipment->update($changes + [
+            'post_status' => $status['status'],
+            'post_operation' => $status['operation'] ? mb_substr($status['operation'], 0, 255) : null,
+            'post_operation_at' => $status['at'] ? Carbon::parse($status['at'])->setTimezone(config('app.timezone')) : null,
+            'tracked_at' => now(),
+            'tracking_finished_at' => $status['finished'] ? now() : null,
+        ]);
+
+        if ($before !== $shipment->post_status) {
+            $this->noteOnOrder($shipment, 'Почта России: «'.$shipment->postStatusLabel().'»'
+                .($shipment->post_operation ? ', '.$shipment->post_operation : '')
+                .($shipment->barcode ? '. Трек '.$shipment->barcode : '').'.');
+        }
+    }
+
+    /** Сбой записи в историю не должен останавливать обновление статусов. */
+    private function noteOnOrder(PochtaShipment $shipment, string $text): void
+    {
+        try {
+            if ($order = $shipment->order()->first()) {
+                app(OrderHistoryService::class)->logNote($order, $text);
+            }
+        } catch (Throwable $exception) {
+            Log::warning('Pochta: статус не записан в историю заказа', ['shipment_id' => $shipment->id, 'error' => $exception->getMessage()]);
+        }
+    }
+
+    /**
+     * Заказы, которые менеджер завёл в кабинете Почты сам, не из админки: ищем по номеру заказа и привязываем, чтобы трек
+     * и статус вернулись в заказ. Отправления, оформленные прямо в отделении, в кабинете не видны и не найдутся.
+     *
+     * @return int сколько привязано
+     */
+    public function adoptFromCabinet(int $days = 60, int $limit = 60): int
+    {
+        $orders = Order::query()
+            ->whereHas('deliveryMethod', fn ($query) => $query->whereIn('code', PochtaDeliveryService::METHOD_CODES))
+            ->where('payment_status', PaymentStatus::PAID->value)
+            ->whereIn('status', array_map(fn (OrderStatus $status) => $status->value, [...self::SHIPPABLE_ORDER_STATUSES, OrderStatus::SHIPPED]))
+            ->where('created_at', '>=', now()->subDays($days))
+            ->whereNotIn('id', PochtaShipment::query()->active()->select('order_id'))
+            ->with('deliveryMethod')->orderByDesc('id')->limit($limit)->get();
+
+        $adopted = 0;
+        foreach ($orders as $order) {
+            try {
+                $number = $this->orderNum($order);
+                $found = $this->delivery->client()->request('GET', '/1.0/shipment/search', query: ['query' => $number]);
+                $same = collect($found['successful'] ? (array) $found['data'] : [])
+                    ->filter(fn ($row) => is_array($row) && (string) ($row['order-num'] ?? '') === $number && isset($row['id']) && ! ($row['is-deleted'] ?? false));
+                // Двух отправлений с одним номером быть не должно: какое верное, решает менеджер.
+                $remote = $same->count() === 1 ? $same->first() : ($same->isEmpty() ? $this->findInBacklog($number) : null);
+                if (! $remote) {
+                    continue;
+                }
+                $shipment = $this->store($order, [
+                    'order-num' => $number, 'mail-type' => (string) ($remote['mail-type'] ?? ''), 'mail-category' => (string) ($remote['mail-category'] ?? ''),
+                    'mass' => (int) ($remote['mass'] ?? 0), 'mail-direct' => (int) ($remote['mail-direct'] ?? config('pochta_countries.RU', 643)),
+                ], $remote, null);
+                $this->noteOnOrder($shipment, 'Почта России: найдено отправление, созданное в кабинете Почты.');
+                $this->syncShipment($shipment);
+                $adopted++;
+            } catch (Throwable $exception) {
+                Log::warning('Pochta: поиск отправления в кабинете не удался', ['order_id' => $order->id, 'error' => $exception->getMessage()]);
+            }
+        }
+
+        return $adopted;
     }
 
     /**

@@ -96,7 +96,7 @@ Schedule::command('cloudpayments:sync-refunds')
     ->everyTwoMinutes()
     ->withoutOverlapping(10);
 
-// Принятые в отделении партии Почты России: трек в заказ и «Отгружен». Пока открытых партий нет, запросов к Почте нет.
+// Почта России: статусы и треки отправлений (и тех, что отправлены в её кабинете), принятым — трек в заказ и «Отгружен».
 Schedule::command('pochta:sync-batches')
     ->everyTenMinutes()
     ->withoutOverlapping(15);

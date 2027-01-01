@@ -129,6 +129,9 @@ class OrderViewController extends Controller
             'payments' => $this->formatPayments($order),
             // Печать товарного чека: цены до скидки и сама скидка.
             'receipt' => app(OrderReceiptAmounts::class)->forOrder($order),
+            // Трек и статус из кабинета Почты России для блока «Доставка».
+            'pochta_shipment' => \App\Models\PochtaShipment::query()->active()->where('order_id', $order->id)->first()?->append('post_status_label')
+                ->only(['barcode', 'state', 'post_status', 'post_status_label', 'post_operation', 'post_operation_at', 'batch_name']),
             // Блок «Расчёты»: оплачено, возвращено, итог, к доплате или к возврату (деньги не двигает).
             'payment_balance' => app(OrderPaymentBalance::class)->forOrder($order),
             'refundable_payments' => app(PaymentRefundService::class)->refundablePayments($order),

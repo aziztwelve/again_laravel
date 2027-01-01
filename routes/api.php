@@ -1087,6 +1087,9 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::prefix('pochta')->name('pochta.')->group(function () {
         $controller = \App\Http\Controllers\Api\Admin\PochtaShipmentController::class;
         Route::get('/shipments', [$controller, 'index'])->name('shipments');
+        Route::post('/shipments/sync', [$controller, 'syncStatuses'])->name('shipments.sync');
+        Route::get('/settings', [$controller, 'settings'])->name('settings');
+        Route::post('/settings', [$controller, 'saveSettings'])->name('settings.save');
         Route::get('/batches', [$controller, 'batches'])->name('batches');
         Route::post('/batches', [$controller, 'createBatch'])->name('batches.create');
         Route::post('/batches/{batch:name}/sending-date', [$controller, 'sendingDate'])->name('batches.sending-date');

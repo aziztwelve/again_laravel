@@ -131,6 +131,9 @@ return [
         // с email из POCHTA_TESTER_EMAILS (через запятую). Покупатель должен быть авторизован.
         'public' => (bool) env('POCHTA_PUBLIC', false),
         'testers' => array_values(array_filter(array_map('trim', explode(',', (string) env('POCHTA_TESTER_EMAILS', ''))))),
+        // Цена и срок для покупателя на сайте: дни к сроку Почты и НДС магазина к её тарифу (уже с НДС Почты). Меняются в
+        // админке: «Почта России» → «Настройки» (delivery_services_settings, pochta.checkout). Сумма всегда округляется вверх до рубля.
+        'checkout' => ['extra_days' => 0, 'vat_percent' => 0],
         // «Тип отправления» в модуле отправки админки: один список для всех заказов, в этом порядке.
         // scope: ru — по России, intl — за границу. to: address — до двери, office — отделение, postamat — почтомат;
         // без to — как выбрал покупатель (отделение или адрес). code — значение в форме (у отделения и почтомата

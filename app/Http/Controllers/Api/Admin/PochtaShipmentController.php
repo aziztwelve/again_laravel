@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Admin;
 use App\Enums\OrderStatus;
 use App\Enums\PaymentStatus;
 use App\Http\Controllers\Controller;
+use App\Models\DeliveryServiceSetting;
 use App\Models\Order;
 use App\Models\PochtaBatch;
 use App\Models\PochtaHiddenOrder;
@@ -179,6 +180,7 @@ class PochtaShipmentController extends Controller
         return match ($request->query('tab')) {
             'shipped' => $this->shippedList(),
             'deleted' => $this->deletedList(),
+            'statuses' => $this->statusList((string) $request->query('status', ''), trim((string) $request->query('q', ''))),
             default => $this->pendingList((int) $request->query('days', 60), trim((string) $request->query('q', ''))),
         };
     }
@@ -356,6 +358,67 @@ class PochtaShipmentController extends Controller
         return $this->ok('', ['tariff' => $tariff ? ['price' => $tariff['price'], 'period' => $tariff['period']] : null]);
     }
 
+    /** «Отправления»: статусы Почты теми же разделами, что в её кабинете. */
+    private function statusList(string $status, string $search): JsonResponse
+    {
+        $counts = PochtaShipment::query()->active()->selectRaw('post_status, count(*) as total')->groupBy('post_status')->pluck('total', 'post_status');
+        $shipments = PochtaShipment::query()->active()
+            ->when(isset(PochtaShipment::POST_STATUSES[$status]), fn ($query) => $query->where('post_status', $status))
+            ->when($search !== '', fn ($query) => $query->where(fn ($query) => $query
+                ->where('order_num', 'like', '%'.$search.'%')->orWhere('barcode', 'like', '%'.$search.'%')))
+            ->with('order.address')->orderByDesc('id')->paginate(50);
+
+        $rows = $shipments->getCollection()->map(fn (PochtaShipment $shipment) => $this->shipmentRow($shipment) + [
+            'order_number' => $shipment->order?->order_number ?: $shipment->order_id,
+            'order_status' => $shipment->order?->status?->label(),
+            'recipient' => trim(implode(' ', array_filter([$shipment->order?->address?->recipient_last_name, $shipment->order?->address?->recipient_first_name]))),
+            'country' => $shipment->order?->address?->country,
+            'city' => $shipment->order?->address?->city,
+        ])->values();
+
+        return $this->ok('', [
+            'rows' => $rows,
+            'meta' => $this->meta($shipments),
+            'statuses' => collect(PochtaShipment::POST_STATUSES)->map(fn (string $label, string $code) => ['code' => $code, 'label' => $label, 'count' => (int) ($counts[$code] ?? 0)])->values(),
+        ]);
+    }
+
+    /** «Обновить статусы»: спрашивает Почту сейчас, не дожидаясь расписания. */
+    public function syncStatuses(Request $request): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+        $adopted = $this->service->adoptFromCabinet(limit: 30);
+        $result = $this->service->syncShipments(40, true);
+
+        return $this->ok(sprintf('Проверено: %d, изменилось: %d.', $result['checked'], $result['changed']).($adopted ? " Найдено в кабинете Почты: {$adopted}." : ''), $result + ['adopted' => $adopted]);
+    }
+
+    /** Цена и срок Почты для покупателя на сайте. */
+    public function settings(Request $request, PochtaDeliveryService $delivery): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+
+        return $this->ok('', ['settings' => $delivery->checkoutSettings()]);
+    }
+
+    public function saveSettings(Request $request): JsonResponse
+    {
+        if (! $this->authorization->canUpdate($request->user())) {
+            return $this->error('Доступ запрещён', 403);
+        }
+        $data = $request->validate(['extra_days' => 'required|integer|min:0|max:30', 'vat_percent' => 'required|numeric|min:0|max:50']);
+
+        $row = DeliveryServiceSetting::query()->firstOrNew(['service_name' => 'pochta']);
+        $row->settings = array_replace_recursive((array) ($row->settings ?? []), ['checkout' => ['extra_days' => (int) $data['extra_days'], 'vat_percent' => (float) $data['vat_percent']]]);
+        $row->save();
+
+        return $this->ok('Настройки сохранены.', ['settings' => (new PochtaDeliveryService())->checkoutSettings()]);
+    }
+
     private function shippedList(): JsonResponse
     {
         $shipments = PochtaShipment::query()
@@ -496,6 +559,11 @@ class PochtaShipmentController extends Controller
             'order_id' => $shipment->order_id,
             'order_num' => $shipment->order_num,
             'state' => $shipment->state,
+            'post_status' => $shipment->post_status,
+            'post_status_label' => $shipment->postStatusLabel(),
+            'post_operation' => $shipment->post_operation,
+            'post_operation_at' => $shipment->post_operation_at?->toIso8601String(),
+            'tracked_at' => $shipment->tracked_at?->toIso8601String(),
             'barcode' => $shipment->barcode,
             'batch_name' => $shipment->batch_name,
             'mail_type' => $shipment->mail_type,
@@ -532,6 +600,9 @@ class PochtaShipmentController extends Controller
                 'order_number' => $shipment->order?->order_number ?: $shipment->order_id,
                 'barcode' => $shipment->barcode,
                 'state' => $shipment->state,
+                'post_status' => $shipment->post_status,
+                'post_status_label' => $shipment->postStatusLabel(),
+                'post_operation' => $shipment->post_operation,
                 'last_error' => $shipment->last_error,
             ])->values(),
         ];
