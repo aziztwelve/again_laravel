@@ -27,7 +27,7 @@ class GiftCardMessageBuilder
             'imageUrl' => $this->certificateImageUrl($nominal),
             'shopUrl' => rtrim((string) config('app.frontend_url'), '/'),
             'supportLinks' => [
-                ['label' => 'Написать в поддержку в WhatsApp', 'url' => 'https://wa.me/79213828888'],
+                ['label' => 'Написать в поддержку на WhatsApp', 'url' => 'https://wa.me/79213828888'],
                 ['label' => 'Написать в поддержку в Telegram', 'url' => 'https://t.me/again8help_bot'],
                 ['label' => 'Написать в поддержку в MAX', 'url' => 'https://max.ru/' . config('services.messenger_deeplinks.max_bot')],
             ],

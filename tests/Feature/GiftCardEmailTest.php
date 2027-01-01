@@ -30,6 +30,8 @@ class GiftCardEmailTest extends TestCase
         $this->assertStringContainsString('нажми на кнопку «Оформить заказ». В поле «Подарочная карта» введи код, указанный выше.', $html);
         $this->assertStringNotContainsString('Введите промокод', $html);
         $this->assertStringContainsString('Ты супер!', $html);
+        $this->assertStringContainsString('Скопируй промокод сертификата', $html);
+        $this->assertStringContainsString('Ждем тебя за покупками снова!', $html);
         $this->assertStringContainsString('Again.', $html);
     }
 
@@ -82,6 +84,9 @@ class GiftCardEmailTest extends TestCase
         $without = $builder->buildEmailHtml($this->card(['nominal' => 2500]));
 
         $this->assertStringContainsString('src="'.url('/storage/gift-certificates/2000.jpg').'"', $with);
+        // Картинка, под ней сумма и промокод, затем текст письма
+        $this->assertMatchesRegularExpression('~2000\.jpg.*Сумма<br>.*2 000 ₽.*Промокод<br>.*AGAIN-TEST-2000.*<h2~su', $with);
+        $this->assertMatchesRegularExpression('~Сумма<br>.*2 500 ₽.*Промокод<br>~su', $without);
         // Логотип AGAIN в шапке есть всегда; картинки сертификата у номинала без изображения быть не должно.
         $this->assertStringNotContainsString('alt="Подарочный сертификат', $without);
         $this->assertStringNotContainsString('gift-certificates/', $without);
