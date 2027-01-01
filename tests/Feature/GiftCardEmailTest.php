@@ -27,8 +27,7 @@ class GiftCardEmailTest extends TestCase
         $this->assertStringContainsString('сумму <strong>2 000 ₽</strong>', $html);
         $this->assertStringContainsString('AGAIN-TEST-2000', $html);
         $this->assertStringContainsString('Как использовать промокод?', $html);
-        $this->assertStringContainsString('нажми на кнопку «Оформить заказ». В поле «Подарочная карта» введи код, указанный выше.', $html);
-        $this->assertStringNotContainsString('Введите промокод', $html);
+        $this->assertStringContainsString('Введи код, указанный выше, в поле «Введите промокод». После этого нажми на кнопку «Оформить заказ».', $html);
         $this->assertStringContainsString('Ты супер!', $html);
         $this->assertStringContainsString('Скопируй промокод сертификата', $html);
         $this->assertStringContainsString('Ждем тебя за покупками снова!', $html);

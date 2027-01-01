@@ -29,8 +29,8 @@ class GiftCardMessageBuilder
             'shopUrl' => rtrim((string) config('app.frontend_url'), '/'),
             'supportLinks' => [
                 ['label' => 'Написать в поддержку на WhatsApp', 'url' => EmailBranding::WHATSAPP_URL],
-                ['label' => 'Написать в поддержку в Telegram', 'url' => 'https://t.me/again8help_bot'],
-                ['label' => 'Написать в поддержку в MAX', 'url' => 'https://max.ru/' . config('services.messenger_deeplinks.max_bot')],
+                ['label' => 'Написать в поддержку TG', 'url' => 'https://t.me/again8help_bot'],
+                ['label' => 'Написать в поддержку MAX', 'url' => 'https://max.ru/' . config('services.messenger_deeplinks.max_bot')],
             ],
         ])->render();
     }
