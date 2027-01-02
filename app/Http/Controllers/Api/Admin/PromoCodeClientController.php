@@ -139,6 +139,13 @@ class PromoCodeClientController extends Controller
             $q->where('client_id', $clientId);
         });
 
+        // «1 раз на пользователя»: использованным считается и код, потраченный с той же почтой вне этого аккаунта.
+        $client = Client::withTrashed()->find($clientId);
+        $query->where(function ($q) use ($client) {
+            $q->where('once_per_client', false)
+                ->orWhereDoesntHave('usages', fn ($usages) => $usages->byPerson($client));
+        });
+
         // Проверяем лимит использований через подсчет записей в usages
         $query->where(function ($q) {
             $q->whereNull('max_uses')

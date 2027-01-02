@@ -97,6 +97,7 @@ class PromoCodeController extends Controller
             'is_unlimited' => 'sometimes|boolean',
 
             'max_uses' => 'nullable|integer|min:1',
+            'once_per_client' => 'boolean',
             'min_order_amount' => 'nullable|numeric|min:0|max:99999999',
             'is_active' => 'boolean',
             'customer_type' => 'nullable|in:authorized,guest,all,hidden',
@@ -134,6 +135,7 @@ class PromoCodeController extends Controller
         }
 
         $validated = $this->alignAppliesToAllProducts($validated);
+        $this->rejectOncePerClientForGuests($validated);
 
         $promo = PromoCode::create($validated);
 
@@ -192,6 +194,7 @@ class PromoCodeController extends Controller
 
             'is_unlimited' => 'sometimes|boolean',
             'max_uses' => 'nullable|integer|min:1',
+            'once_per_client' => 'boolean',
             'min_order_amount' => 'nullable|numeric|min:0|max:99999999',
             'is_active' => 'boolean',
             'customer_type' => 'nullable|in:authorized,guest,all,hidden',
@@ -233,6 +236,7 @@ class PromoCodeController extends Controller
         }
 
         $validated = $this->alignAppliesToAllProducts($validated, $promoCode->type, $promoCode->products()->exists());
+        $this->rejectOncePerClientForGuests($validated, $promoCode);
 
         // Форма админки всегда присылает template_type (birthday/regular) и не знает про «red_envelope»: без этой
         // защиты первая же правка сертификата «Красного конверта» превратила бы его в обычный промокод и сняла бы
@@ -305,6 +309,19 @@ class PromoCodeController extends Controller
         }
 
         return $validated;
+    }
+
+    /** «1 раз на пользователя» требует входа в аккаунт, а гостевой промокод действует только без него. */
+    private function rejectOncePerClientForGuests(array $validated, ?PromoCode $current = null): void
+    {
+        $audience = $validated['customer_type'] ?? $current?->customer_type;
+        $once = $validated['once_per_client'] ?? $current?->once_per_client;
+
+        if ($once && $audience === PromoCode::CUSTOMER_TYPE_GUEST) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'once_per_client' => 'Опция «Один раз на пользователя» не работает с аудиторией «Гости»: гость не входит в аккаунт.',
+            ]);
+        }
     }
 
     public function destroy(PromoCode $promoCode)
@@ -511,6 +528,7 @@ class PromoCodeController extends Controller
             'is_unlimited.boolean' => 'Поле бессрочного промокода должно быть да или нет.',
             'max_uses.integer' => 'Максимальное количество использований должно быть целым числом.',
             'max_uses.min' => 'Максимальное количество использований должно быть не меньше 1.',
+            'once_per_client.boolean' => 'Поле «Один раз на пользователя» должно быть да или нет.',
             'min_order_amount.numeric' => 'Минимальная сумма заказа должна быть числом.',
             'min_order_amount.min' => 'Минимальная сумма заказа не может быть отрицательной.',
             'is_active.boolean' => 'Поле активности должно быть да или нет.',
@@ -542,6 +560,7 @@ class PromoCodeController extends Controller
             'expires_at' => 'дата окончания',
             'is_unlimited' => 'бессрочный промокод',
             'max_uses' => 'максимальное количество использований',
+            'once_per_client' => 'один раз на пользователя',
             'min_order_amount' => 'минимальная сумма заказа',
             'is_active' => 'активность',
             'customer_type' => 'аудитория',

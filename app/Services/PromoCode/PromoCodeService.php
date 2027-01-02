@@ -76,6 +76,21 @@ class PromoCodeService
             ], 400)];
         }
 
+        // «1 раз на пользователя»: гостю нужен вход, повтор ищем по почте. Менеджеру без выбранного клиента
+        // «войдите в аккаунт» не подходит.
+        $once = app(PromoCodeValidationService::class)->checkOncePerClient($promoCode, $client, $excludeOrderId);
+        if (! $once['success']) {
+            if ($isManager && ! $client) {
+                $once = [
+                    'success' => false,
+                    'message' => 'Этот промокод действует один раз на пользователя — выберите клиента в заказе.',
+                    'code' => 'PROMO_REQUIRES_CLIENT',
+                ];
+            }
+
+            return ['error' => response()->json($once, 400)];
+        }
+
         // Админ открыл предпросмотр без выбранного клиента: разрешаем только публичные купоны.
         if (!$client) {
             if ($promoCode->isRedEnvelope() || !$promoCode->applies_to_all_clients) {

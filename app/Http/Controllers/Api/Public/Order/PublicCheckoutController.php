@@ -93,6 +93,13 @@ class PublicCheckoutController extends Controller
             $validated = $request->validated();
             $validated['checkout_idempotency_key'] = $idempotencyKey;
 
+            // Два одновременных оформления одного клиента (две вкладки) проверили бы промокод до записи об
+            // использовании и применили бы его дважды. Блокировка идёт первым запросом транзакции: второе
+            // оформление ждёт первое и уже видит его использование.
+            if ($authUser instanceof Client && ! empty($validated['promo_code'])) {
+                Client::query()->whereKey($authUser->id)->lockForUpdate()->first(['id']);
+            }
+
             /** @var Client|null $orderClient */
             $orderClient = $authUser instanceof Client ? $authUser : null;
 

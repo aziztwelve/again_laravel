@@ -39,7 +39,13 @@ class PromoCodeValidationService
             return $clientCheck;
         }
 
-        // 4. Проверка лимитов использования
+        // 4. «1 раз на пользователя»
+        $onceCheck = $this->checkOncePerClient($promoCode, $client);
+        if (!$onceCheck['success']) {
+            return $onceCheck;
+        }
+
+        // 5. Проверка лимитов использования
         $limitsCheck = $this->checkUsageLimits($promoCode, $client);
         if (!$limitsCheck['success']) {
             return $limitsCheck;
@@ -243,6 +249,48 @@ class PromoCodeValidationService
         }
 
         return ['success' => true];
+    }
+
+    /**
+     * Опция промокода «1 раз на пользователя»: применить код можно только после входа в аккаунт, в котором есть
+     * почта, и только если с этой почтой его ещё не использовали. Отменённый заказ использование возвращает.
+     *
+     * @param int|null $exceptOrderId заказ, который не считается (код повторно проверяют для него же)
+     */
+    public function checkOncePerClient(PromoCode $promoCode, ?Client $client, ?int $exceptOrderId = null): array
+    {
+        if (! $promoCode->once_per_client) {
+            return ['success' => true];
+        }
+
+        if ($client === null) {
+            return [
+                'success' => false,
+                'message' => 'Этот промокод можно использовать один раз. Войдите в аккаунт, чтобы его применить.',
+                'code' => 'PROMO_REQUIRES_AUTH',
+            ];
+        }
+
+        if (trim((string) $client->email) === '') {
+            return [
+                'success' => false,
+                'message' => 'Чтобы применить этот промокод, в аккаунте должна быть указана почта.',
+                'code' => 'PROMO_REQUIRES_EMAIL',
+            ];
+        }
+
+        $used = $promoCode->usages()
+            ->byPerson($client)
+            ->when($exceptOrderId, fn ($query) => $query->where('order_id', '!=', $exceptOrderId))
+            ->exists();
+
+        return $used
+            ? [
+                'success' => false,
+                'message' => 'Промокод уже использован: он действует один раз на одного пользователя.',
+                'code' => 'PROMO_ALREADY_USED',
+            ]
+            : ['success' => true];
     }
 
     /**

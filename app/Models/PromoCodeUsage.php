@@ -62,6 +62,23 @@ class PromoCodeUsage extends Model
     }
 
     /**
+     * Использования одного человека: его аккаунтом или с его почтой — заказом гостя либо другим
+     * (в том числе удалённым) аккаунтом. Регистр букв не важен: колонки почты сравниваются без него.
+     */
+    public function scopeByPerson($query, Client $client)
+    {
+        $email = trim((string) $client->email);
+
+        return $query->where(function ($query) use ($client, $email) {
+            $query->where('client_id', $client->id);
+            if ($email !== '') {
+                $query->orWhereHas('client', fn ($q) => $q->withTrashed()->where('email', $email))
+                    ->orWhereHas('order', fn ($q) => $q->withTrashed()->where('email', $email));
+            }
+        });
+    }
+
+    /**
      * Получить статистику использования промокода
      */
     public static function getPromoCodeStats($promoCodeId)
