@@ -226,6 +226,22 @@ class TrafficSourcesTest extends TestCase
         $this->assertNull($empty['totals']['conversion']['current']);
     }
 
+    public function test_first_day_of_tracking_is_not_used_for_conversion(): void
+    {
+        $this->visit(['referrer' => 'https://ya.ru/']);
+        $today = now()->toDateString();
+        $this->order("{$today} 00:00:01", 'organic', 'yandex');
+        Sanctum::actingAs(User::factory()->create());
+
+        $totals = $this->getJson("/api/analytics/traffic-sources?from={$today}&to={$today}")->assertOk()->json('totals');
+        $this->assertSame([1, 1, null], [$totals['visits']['current'], $totals['paids']['current'], $totals['conversion']['current']]);
+
+        TrafficVisit::query()->update(['visited_at' => now()->subDay()]);
+        $this->visit([]);
+        $totals = $this->getJson("/api/analytics/traffic-sources?from={$today}&to={$today}")->json('totals');
+        $this->assertEquals(100, $totals['conversion']['current']);
+    }
+
     public function test_long_period_is_grouped_by_month_and_wrong_period_is_refused(): void
     {
         $this->history('2026-01-15', 'direct', null, 5);

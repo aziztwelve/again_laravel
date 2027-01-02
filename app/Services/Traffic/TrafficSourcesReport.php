@@ -14,12 +14,16 @@ use Illuminate\Support\Facades\DB;
  * заказы — все с известным источником (и неоплаченные), оплаты — оплаченные, конверсия — оплаты / визиты.
  *
  * Визиты складываются из своего учёта (traffic_visits) и истории InSales (traffic_daily_visits). За дни,
- * когда визиты не записывались, отдаём null, а не ноль, и в конверсию такие дни не берём.
+ * когда визиты не записывались, отдаём null, а не ноль. В конверсию такие и неполные дни (когда учёт начался
+ * или закончился среди дня) не берём.
  */
 class TrafficSourcesReport
 {
     /** Длиннее — график по месяцам, а не по дням. */
     private const DAILY_CHART_DAYS = 93;
+
+    /** День переезда с InSales: там визиты только до обеда, заказы — за весь день. */
+    private const MOVING_DAY = '2026-11-04';
 
     private const METRICS = ['visits', 'orders', 'paids', 'conversion', 'average_check', 'paid_sum'];
 
@@ -59,7 +63,7 @@ class TrafficSourcesReport
             ->map(fn ($row) => [...(array) $row, 'visits' => (int) $row->visits]);
     }
 
-    /** @return array{rows: Collection, days: array<string, bool>} строки день × канал × подканал и дни с учётом визитов */
+    /** @return array{rows: Collection, days: array<string, string>} строки день × канал × подканал и учёт визитов по дням: '', partial, full */
     private function collect(CarbonImmutable $from, CarbonImmutable $to, array $channels): array
     {
         $paid = PaymentStatus::PAID->value;
@@ -87,8 +91,8 @@ class TrafficSourcesReport
                 'orders' => (int) $row->orders,
                 'paids' => (int) $row->paids,
                 'paid_sum' => (float) $row->paid_sum,
-                // Оплаты дня, за который визитов нет, в конверсию не идут.
-                'tracked_paids' => ($days[(string) $row->day] ?? false) ? (int) $row->paids : 0,
+                'full_day_visits' => ($days[(string) $row->day] ?? '') === 'full' ? (int) $row->visits : 0,
+                'full_day_paids' => ($days[(string) $row->day] ?? '') === 'full' ? (int) $row->paids : 0,
             ]),
         ];
     }
@@ -108,7 +112,7 @@ class TrafficSourcesReport
         return DB::table('orders')->whereNull('deleted_at')->whereBetween('created_at', [$from->startOfDay(), $to->endOfDay()]);
     }
 
-    /** @return array<string, bool> */
+    /** @return array<string, string> '' — визиты не записывались, partial — только часть дня, full — весь день */
     private function trackedDays(CarbonImmutable $from, CarbonImmutable $to): array
     {
         $own = DB::table('traffic_visits')->min('visited_at');
@@ -119,8 +123,13 @@ class TrafficSourcesReport
         $days = [];
         for ($day = $from->startOfDay(); $day <= $to; $day = $day->addDay()) {
             $date = $day->toDateString();
-            $days[$date] = ($own && $date >= $own && $date <= $today)
+            $tracked = ($own && $date >= $own && $date <= $today)
                 || ($history->first && $date >= $history->first && $date <= $history->last);
+            $days[$date] = match (true) {
+                ! $tracked => '',
+                $date === $own, $date === self::MOVING_DAY => 'partial',
+                default => 'full',
+            };
         }
 
         return $days;
@@ -135,7 +144,8 @@ class TrafficSourcesReport
 
     private function metrics(Collection $rows, array $days): array
     {
-        $visits = in_array(true, $days, true) ? $rows->sum('visits') : null;
+        $visits = array_filter($days) ? $rows->sum('visits') : null;
+        $fullDayVisits = in_array('full', $days, true) ? $rows->sum('full_day_visits') : null;
         $paids = $rows->sum('paids');
         $sum = round($rows->sum('paid_sum'), 2);
 
@@ -143,7 +153,7 @@ class TrafficSourcesReport
             'visits' => $visits,
             'orders' => $rows->sum('orders'),
             'paids' => $paids,
-            'conversion' => $visits === null ? null : ($visits > 0 ? round($rows->sum('tracked_paids') / $visits * 100, 1) : 0.0),
+            'conversion' => $fullDayVisits === null ? null : ($fullDayVisits > 0 ? round($rows->sum('full_day_paids') / $fullDayVisits * 100, 1) : 0.0),
             'average_check' => $paids > 0 ? round($sum / $paids, 2) : 0.0,
             'paid_sum' => $sum,
         ];
@@ -154,7 +164,7 @@ class TrafficSourcesReport
         $now = $this->metrics($filter ? $current['rows']->filter($filter) : $current['rows'], $current['days']);
         $before = $this->metrics($filter ? $previous['rows']->filter($filter) : $previous['rows'], $previous['days']);
         // Неполный период с полным не сравниваем: получилось бы ложное падение визитов.
-        $comparable = ! in_array(false, $current['days'], true) && ! in_array(false, $previous['days'], true);
+        $comparable = ! in_array('', $current['days'], true) && ! in_array('', $previous['days'], true);
 
         $result = [];
         foreach (self::METRICS as $metric) {
