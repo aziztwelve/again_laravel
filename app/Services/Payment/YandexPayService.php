@@ -436,6 +436,7 @@ class YandexPayService
                 $unitPrice + $unitDiscount,
                 $unitPrice,
                 $item->product?->receiptVat(),
+                (bool) $item->product?->isGiftCertificate(),
             );
         }
 
@@ -503,6 +504,7 @@ class YandexPayService
         ?float $unitPrice = null,
         ?float $discountedUnitPrice = null,
         ?int $vatPercent = null,
+        bool $giftCertificate = false,
     ): array {
         $receiptTax = $this->taxCode($vatPercent) ?? config('payment.providers.yandexpay.receipt_tax');
 
@@ -516,7 +518,10 @@ class YandexPayService
             'total' => $this->money($total),
             // Ставку НДС отправляем только когда онлайн-касса включена в
             // кабинете: иначе Яндекс Пэй чек не формирует и поле не нужно.
-            'receipt' => filled($receiptTax) ? ['tax' => (int) $receiptTax] : null,
+            // Подарочный сертификат — аванс: 3 «Аванс» (тег 1214), 10 «Платёж» (тег 1212).
+            'receipt' => filled($receiptTax)
+                ? ['tax' => (int) $receiptTax] + ($giftCertificate ? ['paymentMethodType' => 3, 'paymentSubjectType' => 10] : [])
+                : null,
         ], static fn ($value) => $value !== null);
     }
 

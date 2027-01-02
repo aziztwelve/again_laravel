@@ -9,6 +9,7 @@ use App\Services\Payment\RobokassaService;
 use App\Models\DeliveryMethod;
 use App\Models\Order;
 use App\Models\Product;
+use App\Models\PromoCode;
 use App\Models\User;
 use App\Services\Client\GuestClientService;
 use App\Services\Client\ClientConsentService;
@@ -162,6 +163,17 @@ class PublicCheckoutController extends Controller
                 }
 
                 $promoCode = $promoResult['promo_code'];
+            }
+
+            // В заказе одни подарочные сертификаты: промокоды и акции на них не действуют, поэтому не применяем
+            // их совсем — иначе промокод списался бы с нулевой скидкой, а подарок некуда было бы везти.
+            $onlyCertificates = Product::query()
+                ->whereIn('id', array_column($validated['items'], 'product_id'))
+                ->where('name', '!=', PromoCode::GIFT_CARD_PRODUCT_NAME)
+                ->doesntExist();
+            if ($onlyCertificates) {
+                $promoCode = null;
+                $validated['promotions'] = [];
             }
 
             // 2. Подарочная карта (применение по коду)
@@ -396,11 +408,14 @@ class PublicCheckoutController extends Controller
                         $nominal = $this->orderCreationService->extractGiftCardNominal($item);
                         if ($nominal) {
                             $giftCardData = $request->input('gift_card_data', []);
-                            $this->giftCardService->createFromOrder(
-                                $order,
-                                $giftCardData,
-                                $nominal
-                            );
+                            // Две штуки в корзине — два сертификата, у каждого свой код.
+                            for ($i = 0; $i < max(1, (int) ($item['quantity'] ?? 1)); $i++) {
+                                $this->giftCardService->createFromOrder(
+                                    $order,
+                                    $giftCardData,
+                                    $nominal
+                                );
+                            }
                         }
                     }
                 }

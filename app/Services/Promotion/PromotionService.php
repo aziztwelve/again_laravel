@@ -3,6 +3,8 @@
 namespace App\Services\Promotion;
 
 use App\Models\Order;
+use App\Models\Product;
+use App\Models\PromoCode;
 use App\Models\Promotion;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -15,6 +17,23 @@ class PromotionService
      */
     public function findApplicablePromotions(array $cartItems, float $cartTotal, ?int $clientId = null): Collection
     {
+        // Подарочные сертификаты в акциях не участвуют: ни в сумме покупки, ни как товар-триггер.
+        $certificateIds = Product::query()
+            ->whereIn('id', array_filter(array_column($cartItems, 'product_id')))
+            ->where('name', PromoCode::GIFT_CARD_PRODUCT_NAME)
+            ->pluck('id')
+            ->all();
+        if ($certificateIds !== []) {
+            [$certificates, $cartItems] = collect($cartItems)
+                ->partition(fn (array $item) => in_array((int) $item['product_id'], $certificateIds, true))
+                ->map(fn (Collection $items) => $items->values()->all())
+                ->all();
+            if ($cartItems === []) {
+                return collect();
+            }
+            $cartTotal -= array_sum(array_map(fn (array $item) => (float) ($item['price'] ?? 0) * (int) ($item['quantity'] ?? 1), $certificates));
+        }
+
         // Получаем активные акции
         // Ступенчатые скидки считает TieredDiscountService: здесь только акции с подарком, иначе
         // скидочная акция вытеснила бы подарочную и потребовала бы выбрать подарок.

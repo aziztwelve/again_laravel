@@ -40,15 +40,47 @@ class GiftCardMessageBuilder
      * Отдаётся nginx по /storage/, поэтому открывается и при закрытой витрине.
      * Для номинала без картинки блок в письме просто не выводится.
      */
-    protected function certificateImageUrl(float $nominal): ?string
+    public function certificateImageUrl(float $nominal): ?string
+    {
+        $path = $this->certificateImagePath($nominal);
+
+        return $path ? url('/storage/' . $path) : null;
+    }
+
+    /**
+     * Сертификат для мессенджеров покупателя (Telegram, MAX, VK): уходит сразу после оплаты вместе с картинкой.
+     * Если карта куплена другому человеку, вместо обращения указан получатель.
+     */
+    public function buildMessengerCertificate(GiftCard $giftCard, bool $forBuyer): string
+    {
+        $name = trim((string) $giftCard->recipient_name);
+        $site = rtrim((string) config('app.frontend_url'), '/');
+        $heading = $forBuyer
+            ? [($name !== '' ? "{$name}, заботиться" : 'Заботиться').' о себе — это здорово!🌸', '', 'Твой подарочный сертификат Again:']
+            : ['Подарочный сертификат Again оформлен 🎁', 'Получатель: '.($name ?: $giftCard->recipient_email ?: $giftCard->recipient_phone ?: 'не указан'), ''];
+
+        return implode("\n", [
+            ...$heading,
+            'Сумма: '.OrderMessageText::money((float) $giftCard->nominal),
+            'Промокод: '.$giftCard->code,
+            '',
+            'Как использовать промокод?',
+            "1. Выбери бельё на сайте {$site} и перейди к оформлению заказа.",
+            '2. Введи промокод в поле «Подарочная карта».',
+            '3. Сумма заказа пересчитается автоматически.',
+        ]);
+    }
+
+    /** Путь картинки сертификата в storage/app/public или null, если для номинала её нет. */
+    public function certificateImagePath(float $nominal): ?string
     {
         if ($nominal <= 0 || floor($nominal) !== $nominal) {
             return null;
         }
 
-        $path = 'gift-certificates/' . (int) $nominal . '.jpg';
+        $path = 'gift-certificates/'.(int) $nominal.'.jpg';
 
-        return Storage::disk('public')->exists($path) ? url('/storage/' . $path) : null;
+        return Storage::disk('public')->exists($path) ? $path : null;
     }
 
     public function buildIssued(GiftCard $giftCard): string

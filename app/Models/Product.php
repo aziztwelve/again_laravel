@@ -424,6 +424,12 @@ class Product extends Model implements HasMedia
     }
 
 
+    /** Товар «Подарочный сертификат»: в чеке это аванс, скидки и промокоды на него не действуют. */
+    public function isGiftCertificate(): bool
+    {
+        return $this->name === PromoCode::GIFT_CARD_PRODUCT_NAME;
+    }
+
     /**
      * Ставка НДС для чека (%): из МойСклад, а если там не задана — общая
      * ставка из настроек (payment.receipt_default_vat).

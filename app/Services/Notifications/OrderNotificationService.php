@@ -182,11 +182,54 @@ class OrderNotificationService
             return;
         }
 
-        $this->dispatchToCustomerChannels($order, $order->client, $this->giftCardMessageBuilder->buildIssued($giftCard), [
-            'type' => 'gift_card_issued',
+        // В мессенджеры уходит сам сертификат: картинка, сумма и промокод. На почту — короткое подтверждение,
+        // письмо с сертификатом отправляет GiftCardDeliveryService.
+        $buyerEmail = mb_strtolower(trim((string) ($order->client?->notificationEmail() ?: $order->email)));
+        $forBuyer = $buyerEmail !== '' && $buyerEmail === mb_strtolower(trim((string) $giftCard->recipient_email));
+        $certificate = $this->giftCardMessageBuilder->buildMessengerCertificate($giftCard, $forBuyer);
+        $imagePath = $this->giftCardMessageBuilder->certificateImagePath((float) $giftCard->nominal);
+
+        foreach ($this->customerChannelResolver->resolve($order->client, $order->email) as $recipient) {
+            $isEmail = $recipient['channel'] === 'email';
+            $data = [
+                'type' => 'gift_card_issued',
+                'order_id' => $order->id,
+                'gift_card_id' => $giftCard->id,
+                'subject' => 'Подарочная карта оформлена',
+                'mirror_conversation' => [
+                    'source' => $recipient['source'],
+                    'external_id' => $recipient['recipient_id'],
+                    'client_id' => $order->client_id,
+                ],
+            ];
+            if (! $isEmail && $imagePath !== null) {
+                // Telegram берёт картинку по ссылке, VK и MAX загружают файл.
+                $data += $recipient['channel'] === 'telegram'
+                    ? [
+                        'image_url' => $this->giftCardMessageBuilder->certificateImageUrl((float) $giftCard->nominal),
+                        'image_optional' => true,
+                        'product_url' => rtrim((string) config('app.frontend_url'), '/').'/catalog',
+                        'action_label' => 'Выбрать бельё',
+                    ]
+                    : ['attachments' => [['type' => 'image', 'file_path' => $imagePath]]];
+            }
+
+            $this->transactionalNotificationDispatcher->dispatch(
+                'gift_card_issued',
+                'gift_card',
+                (int) $giftCard->id,
+                $recipient,
+                $isEmail
+                    ? $this->giftCardMessageBuilder->buildIssued($giftCard)
+                    : OrderMessageText::forChannel($recipient['channel'], $certificate),
+                $data,
+            );
+        }
+
+        Log::info('Customer notifications queued', [
             'order_id' => $order->id,
-            'gift_card_id' => $giftCard->id,
-            'subject' => 'Подарочная карта оформлена',
+            'type' => 'gift_card_issued',
+            'client_id' => $order->client_id,
         ]);
     }
 

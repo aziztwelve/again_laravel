@@ -323,14 +323,16 @@ class RobokassaService
             ->where('is_gift', false)
             ->map(function ($item) use ($defaultVat): array {
                 $quantity = max(1, (int) $item->quantity);
+                // Подарочный сертификат — аванс, а не продажа товара.
+                $certificate = (bool) $item->product?->isGiftCertificate();
 
                 return [
                     'name' => $this->itemName((string) ($item->product?->name ?? $item->legacy_name ?? 'Товар')),
                     'quantity' => $quantity,
                     // price — финальная цена единицы после скидок (см. Order::updateTotalAmount).
                     'sum' => round((float) $item->price * $quantity, 2),
-                    'payment_method' => 'full_payment',
-                    'payment_object' => 'commodity',
+                    'payment_method' => $certificate ? 'advance' : 'full_payment',
+                    'payment_object' => $certificate ? 'payment' : 'commodity',
                     'tax' => $this->tax($item->product?->receiptVat() ?? $defaultVat),
                 ];
             })

@@ -41,12 +41,15 @@ class TelegramNotificationChannel extends BaseNotificationChannel
                     'parse_mode' => 'HTML',
                     'reply_markup' => json_encode([
                         'inline_keyboard' => [[[
-                            'text' => 'Купить',
+                            'text' => $data['action_label'] ?? 'Купить',
                             'url' => $data['product_url'] ?? $imageUrl,
                         ]]],
                     ], JSON_UNESCAPED_UNICODE),
                 ]);
-            } else {
+            }
+
+            // Картинка необязательна: если Telegram её не принял, клиент всё равно должен получить текст.
+            if (! $imageUrl || (! $response->successful() && ! empty($data['image_optional']))) {
                 $response = $telegram->post("https://api.telegram.org/bot{$chat->bot->token}/sendMessage", [
                     'chat_id' => $recipientId,
                     'text' => $message,

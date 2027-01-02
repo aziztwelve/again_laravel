@@ -358,6 +358,9 @@ class CloudPaymentsController extends Controller
                     'quantity' => $quantity,
                     'amount' => $amount,
                     'vat' => $item->product?->receiptVat() ?? $defaultVat,
+                    // Подарочный сертификат — аванс: признак способа расчёта 3 «Аванс» (тег 1214),
+                    // признак предмета расчёта 10 «Платёж» (тег 1212).
+                    ...($item->product?->isGiftCertificate() ? ['method' => 3, 'object' => 10] : []),
                 ];
             })
             ->values();

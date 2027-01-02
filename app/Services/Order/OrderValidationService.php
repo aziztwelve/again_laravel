@@ -633,6 +633,10 @@ class OrderValidationService
 
     private function isPromoApplicableToProduct(PromoCode $promoCode, int $productId, ?int $variantId): bool
     {
+        if ($promoCode->excludesProduct($productId)) {
+            return false;
+        }
+
         if ($promoCode->type === 'all' || $promoCode->applies_to_all_products) {
             return true;
         }

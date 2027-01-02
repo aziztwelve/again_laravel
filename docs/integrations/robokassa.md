@@ -63,6 +63,8 @@
 Чек передаётся в Robokassa параметром `Receipt` (`ROBOKASSA_SEND_RECEIPT=true`):
 - позиции заказа: `name` (до 128 символов, без кавычек и `\`), `quantity`, `sum` (итог строки после
   скидок), `payment_method=full_payment`, `payment_object=commodity`, `tax`;
+- строка «Подарочный сертификат»: `payment_method=advance`, `payment_object=payment` (аванс / платёж);
+  возврат берёт те же значения;
 - строка «Доставка»: `payment_object=service`;
 - НДС: ставка товара (`products.vat`), по умолчанию **5 %** (`ROBOKASSA_RECEIPT_VAT`) → `vat5`;
   система налогообложения (`sno`) не передаётся — берётся из кабинета;

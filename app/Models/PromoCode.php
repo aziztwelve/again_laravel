@@ -229,8 +229,26 @@ class PromoCode extends Model
         }
     }
 
+    /** ID товаров «Подарочный сертификат»; читаются один раз на экземпляр промокода. */
+    private ?array $giftCertificateIds = null;
+
+    /** Промокоды на подарочный сертификат не действуют, даже «на все товары». */
+    public function excludesProduct($productId): bool
+    {
+        $this->giftCertificateIds ??= Product::query()
+            ->where('name', self::GIFT_CARD_PRODUCT_NAME)
+            ->pluck('id')
+            ->all();
+
+        return in_array((int) $productId, $this->giftCertificateIds, true);
+    }
+
     public function isApplicableToProduct($productId): bool
     {
+        if ($this->excludesProduct($productId)) {
+            return false;
+        }
+
         // Промокод применим ко всем товарам, если type='all' ИЛИ
         // applies_to_all_products=true. Эти два поля исторически дублируют
         // друг друга (type добавлен позже миграцией 2025_09_25), и в legacy

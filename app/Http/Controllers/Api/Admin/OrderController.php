@@ -361,13 +361,15 @@ class OrderController extends Controller
 
                             $giftCardData = $request->input('gift_card_data', []);
 
-                            // Создаём подарочную карту
-                            app(\App\Services\GiftCard\GiftCardService::class)
-                                ->createFromOrder(
-                                    $order,
-                                    $giftCardData,
-                                    $nominal
-                                );
+                            // Создаём подарочную карту: две штуки — две карты, у каждой свой код.
+                            for ($i = 0; $i < max(1, (int) ($item['quantity'] ?? 1)); $i++) {
+                                app(\App\Services\GiftCard\GiftCardService::class)
+                                    ->createFromOrder(
+                                        $order,
+                                        $giftCardData,
+                                        $nominal
+                                    );
+                            }
 
                         }
                     }
