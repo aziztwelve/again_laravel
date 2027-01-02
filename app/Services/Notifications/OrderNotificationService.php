@@ -152,7 +152,8 @@ class OrderNotificationService
 
     public function shouldNotifyPaid(Order $order): bool
     {
-        if (! config('order_notifications.paid.enabled', true) || (float) $order->total_amount <= 0) {
+        if (! config('order_notifications.paid.enabled', true)
+            || ((float) $order->total_amount <= 0 && ! $order->isCoveredByGiftCard())) {
             return false;
         }
 

@@ -24,6 +24,14 @@ class ActivateGiftCardsAfterPayment
 
         try {
             app(GiftCardService::class)->activatePaidOrderCards($event->order);
+
+            // Оплата дошла уже после отмены: сертификат, которым оплачена часть заказа, вернулся клиенту, списываем снова.
+            if (! app(GiftCardService::class)->holdForOrder($event->order)) {
+                Log::error('Order is paid, but its gift card has no money left', [
+                    'order_id' => $event->order->id,
+                    'gift_card_id' => $event->order->gift_card_id,
+                ]);
+            }
         } catch (Throwable $exception) {
             Log::error('Failed to activate gift cards after payment', [
                 'order_id' => $event->order->id,

@@ -65,6 +65,8 @@
   скидок), `payment_method=full_payment`, `payment_object=commodity`, `tax`;
 - строка «Подарочный сертификат»: `payment_method=advance`, `payment_object=payment` (аванс / платёж);
   возврат берёт те же значения;
+- заказ, часть которого оплачена сертификатом: во всех строках, включая доставку,
+  `payment_method=full_prepayment`, `payment_object=payment`;
 - строка «Доставка»: `payment_object=service`;
 - НДС: ставка товара (`products.vat`), по умолчанию **5 %** (`ROBOKASSA_RECEIPT_VAT`) → `vat5`;
   система налогообложения (`sno`) не передаётся — берётся из кабинета;

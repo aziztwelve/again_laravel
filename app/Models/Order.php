@@ -458,6 +458,11 @@ class Order extends Model
 
     public function canBePaid(): bool
     {
+        // Отменённый заказ: деньги вернулись на сертификат, и доплата одного остатка отдала бы товар почти даром.
+        if ($this->status === OrderStatus::CANCELLED && $this->hasGiftCard()) {
+            return false;
+        }
+
         return in_array($this->payment_status, [
             PaymentStatus::PENDING,
             PaymentStatus::FAILED,
@@ -527,6 +532,35 @@ class Order extends Model
     public function hasGiftCard(): bool
     {
         return ! is_null($this->gift_card_id) && $this->gift_card_amount > 0;
+    }
+
+    /** Значение payment_id у заказа, который целиком оплачен сертификатом: платежа в кассе у него нет. */
+    public const PAID_BY_GIFT_CARD = 'gift_card';
+
+    /** Сертификат покрыл весь заказ вместе с доставкой: доплачивать нечего. */
+    public function isCoveredByGiftCard(): bool
+    {
+        return $this->hasGiftCard() && (float) $this->total_amount <= 0;
+    }
+
+    /**
+     * Заказ, целиком покрытый сертификатом, считается оплаченным: касса нулевую сумму не принимает, и без
+     * этого он висел бы неоплаченным до автоотмены. Возвращает true, если заказ стал оплаченным сейчас.
+     */
+    public function settleByGiftCard(): bool
+    {
+        if (! $this->isCoveredByGiftCard() || $this->status === OrderStatus::CANCELLED || ! $this->canBePaid()) {
+            return false;
+        }
+
+        // Оплатой считаем только деньги, которые действительно списаны с карты.
+        if (! app(\App\Services\GiftCard\GiftCardService::class)->holdForOrder($this)) {
+            return false;
+        }
+
+        $this->updatePaymentStatus(PaymentStatus::PAID, self::PAID_BY_GIFT_CARD);
+
+        return true;
     }
 
     /**

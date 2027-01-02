@@ -180,10 +180,15 @@ class OrderMessageBuilder
     {
         $order->loadMissing(['address', 'client.profile', 'deliveryMethod']);
         $orderNumber = $order->order_number ?? $order->id;
+        $certificate = $order->hasGiftCard() ? (float) $order->gift_card_amount : 0.0;
 
         $blocks = [[
             OrderMessageText::greeting($order),
-            "Мы получили оплату заказа №{$orderNumber} на сумму ".OrderMessageText::money((float) $order->total_amount).'. Спасибо!',
+            "Мы получили оплату заказа №{$orderNumber} на сумму ".OrderMessageText::money((float) $order->total_amount + $certificate).'. Спасибо!',
+            ...($certificate > 0 ? [
+                'Сертификатом: '.OrderMessageText::money($certificate)
+                    .((float) $order->total_amount > 0 ? ', доплата: '.OrderMessageText::money((float) $order->total_amount) : '').'.',
+            ] : []),
         ]];
 
         $method = $this->deliveryMethodLine($order);

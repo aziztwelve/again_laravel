@@ -458,6 +458,8 @@ class PublicCheckoutController extends Controller
                 ]);
             }
 
+            $this->orderCreationService->notifyPaidByGiftCard($order);
+
             // Выгружаем заказ в МойСклад сразу при создании, независимо от
             // оплаты. Асинхронно — ошибка МойСклад не должна блокировать
             // клиента. Повторно выгружается (обновляется) после оплаты через

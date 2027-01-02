@@ -58,9 +58,11 @@ class OrderPaymentBalance
             if ($order->payment_status !== PaymentStatus::PAID) {
                 return $this->result($total, 0.0, 0.0, null, false, 0.0);
             }
-            // Оплачен вне системы: платежей нет, считаем оплаченным на всю сумму.
-            $outside = true;
-            $paid = $total;
+            // Оплачен вне системы: платежей нет, считаем оплаченным на всю сумму. Заказ, целиком оплаченный
+            // сертификатом, денег не приносил: total_amount у него уже без сертификата, и если менеджер
+            // добавит товар, весь остаток — долг клиента.
+            $outside = $order->payment_id !== Order::PAID_BY_GIFT_CARD;
+            $paid = $outside ? $total : 0.0;
             $refunded = 0.0;
             $compensated = 0.0;
         } else {

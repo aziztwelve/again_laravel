@@ -335,7 +335,7 @@ class CloudPaymentsController extends Controller
      *
      * CloudPayments требует, чтобы сумма receipt.items совпадала с суммой
      * способов оплаты. При частичной оплате сертификатом разница передаётся
-     * как встречное предоставление (provision), а не как отрицательная строка.
+     * как зачёт аванса (advancePayment), а не как отрицательная строка.
      *
      * @return array{items: array<int, array<string, float|int|string>>, email?: string, amounts: array<string, float>}|null
      */
@@ -344,8 +344,10 @@ class CloudPaymentsController extends Controller
         $order->loadMissing(['items.product']);
         $defaultVat = (int) config('payment.providers.cloudpayment.receipt_vat', 5);
 
+        $prepaid = $order->hasGiftCard() ? ['method' => 1, 'object' => 10] : [];
+
         $items = $order->items
-            ->map(function ($item) use ($defaultVat): array {
+            ->map(function ($item) use ($defaultVat, $prepaid): array {
                 $quantity = max(1, (int) $item->quantity);
                 $amount = round((float) $item->price * $quantity, 2);
                 $unitDiscount = max(0, round((float) ($item->discount ?? 0), 2));
@@ -358,9 +360,12 @@ class CloudPaymentsController extends Controller
                     'quantity' => $quantity,
                     'amount' => $amount,
                     'vat' => $item->product?->receiptVat() ?? $defaultVat,
-                    // Подарочный сертификат — аванс: признак способа расчёта 3 «Аванс» (тег 1214),
-                    // признак предмета расчёта 10 «Платёж» (тег 1212).
-                    ...($item->product?->isGiftCertificate() ? ['method' => 3, 'object' => 10] : []),
+                    // Признак способа расчёта (тег 1214) и предмета расчёта (тег 1212). Покупка сертификата —
+                    // 3 «Аванс» и 10 «Платёж», заказ с оплатой сертификатом — 1 «Предоплата 100 %» и 10 «Платёж».
+                    ...match (true) {
+                        (bool) $item->product?->isGiftCertificate() => ['method' => 3, 'object' => 10],
+                        default => $prepaid,
+                    },
                 ];
             })
             ->values();
@@ -373,6 +378,7 @@ class CloudPaymentsController extends Controller
                 'quantity' => 1,
                 'amount' => $deliveryCost,
                 'vat' => $defaultVat,
+                ...$prepaid,
             ]);
         }
 
@@ -390,7 +396,8 @@ class CloudPaymentsController extends Controller
         $amounts = ['electronic' => $paymentAmount];
         $nonElectronicAmount = round($receiptTotal - $paymentAmount, 2);
         if ($nonElectronicAmount > 0) {
-            $amounts['provision'] = $nonElectronicAmount;
+            // Сертификат — зачёт полученного раньше аванса, в чеке строка «Предоплата (аванс)».
+            $amounts[$order->hasGiftCard() ? 'advancePayment' : 'provision'] = $nonElectronicAmount;
         }
 
         $receipt = [

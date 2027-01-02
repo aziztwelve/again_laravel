@@ -65,7 +65,7 @@ SDK callback и redirect используются только для интер
 | Корзина | Передавать все товары и доставку отдельной позицией. Суммы позиций, количество и `cart.total.amount` должны совпадать с заказом. |
 | Webhook | Принимать `application/octet-stream`, извлекать JWT из тела и проверять ES256 до разбора payload. Проверять `merchantId`, order ID, сумму и допустимый переход статуса. |
 | Повторы | Webhook обрабатывать идемпотентно. Повторный `CAPTURED` не создаёт второй `Payment`, доставку или событие оплаты. На успешно обработанное уведомление отвечать HTTP 200. |
-| Фискализация | Передать `fiscalContact`, `cart`, `currencyCode`, `availablePaymentMethods` и `cart.items[].receipt.tax`, если в кабинете Яндекс Пэй включена онлайн-касса. Ставка НДС должна быть согласована с бухгалтерией. Строка «Подарочный сертификат» дополнительно несёт `paymentMethodType: 3` (аванс) и `paymentSubjectType: 10` (платёж). |
+| Фискализация | Передать `fiscalContact`, `cart`, `currencyCode`, `availablePaymentMethods` и `cart.items[].receipt.tax`, если в кабинете Яндекс Пэй включена онлайн-касса. Ставка НДС должна быть согласована с бухгалтерией. Строка «Подарочный сертификат» дополнительно несёт `paymentMethodType: 3` (аванс) и `paymentSubjectType: 10` (платёж). Заказ с частичной оплатой сертификатом — `paymentMethodType: 1` (предоплата 100 %) и `10` во всех строках. |
 | CSP | Разрешить для витрины `script-src`, `frame-src`, `img-src`, `connect-src: https://pay.yandex.ru`; не добавлять небезопасные wildcard-исключения. |
 
 ## Backend-работы

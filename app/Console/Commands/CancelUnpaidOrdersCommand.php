@@ -56,6 +56,11 @@ class CancelUnpaidOrdersCommand extends Command
 
         foreach ($orders as $order) {
             try {
+                // Сертификат покрыл весь заказ (например, менеджер снизил цену): это оплаченный заказ, не отменяем.
+                if ($order->settleByGiftCard()) {
+                    continue;
+                }
+
                 $success = $orderCreationService->cancelOrder(
                     $order,
                     $order->reservation_expires_at

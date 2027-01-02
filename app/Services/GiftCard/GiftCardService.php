@@ -272,6 +272,78 @@ class GiftCardService
         }
     }
 
+    /** Сколько с карты сейчас списано по этому заказу: списания минус возвраты. */
+    public function heldForOrder(Order $order): float
+    {
+        $sums = GiftCardTransaction::query()
+            ->where('order_id', $order->id)
+            ->where('gift_card_id', $order->gift_card_id)
+            ->whereIn('type', [GiftCardTransaction::TYPE_USAGE, GiftCardTransaction::TYPE_REFUND])
+            ->selectRaw('type, SUM(amount) as total')
+            ->groupBy('type')
+            ->pluck('total', 'type');
+
+        return round(
+            (float) ($sums[GiftCardTransaction::TYPE_USAGE] ?? 0) - (float) ($sums[GiftCardTransaction::TYPE_REFUND] ?? 0),
+            2
+        );
+    }
+
+    /** Заказ отменён: вернуть на карту то, что с неё списано. Повторный вызов ничего не добавит. */
+    public function releaseForOrder(Order $order): float
+    {
+        $held = $order->hasGiftCard() ? $this->heldForOrder($order) : 0.0;
+        if ($held <= 0 || ! $order->giftCard) {
+            return 0.0;
+        }
+
+        $this->refund($order->giftCard, $order, $held);
+
+        return $held;
+    }
+
+    /** Хватит ли денег на карте, чтобы вернуть отменённый заказ в работу. */
+    public function canHoldForOrder(Order $order): bool
+    {
+        $missing = $order->hasGiftCard() ? $this->missingForOrder($order) : 0.0;
+
+        return $missing <= 0
+            || ($order->giftCard?->isActive() && (float) $order->giftCard->balance >= $missing);
+    }
+
+    private function missingForOrder(Order $order): float
+    {
+        return round((float) $order->gift_card_amount - $this->heldForOrder($order), 2);
+    }
+
+    /**
+     * Отменённый заказ вернули в работу (или оплатили уже после отмены): списать сертификат снова.
+     *
+     * @return bool false — на карте больше нет нужной суммы, заказ сертификатом не покрыт
+     */
+    public function holdForOrder(Order $order): bool
+    {
+        if (! $order->hasGiftCard()) {
+            return true;
+        }
+
+        return DB::transaction(function () use ($order): bool {
+            $card = GiftCard::query()->lockForUpdate()->find($order->gift_card_id);
+            $missing = $this->missingForOrder($order);
+            if ($missing <= 0) {
+                return true;
+            }
+            if (! $card || ! $card->isActive() || (float) $card->balance < $missing) {
+                return false;
+            }
+
+            $card->deduct($missing);
+            GiftCardTransaction::createUsage($card, $order, $missing);
+
+            return true;
+        });
+    }
+
     /**
      * Аннулирование карты
      */

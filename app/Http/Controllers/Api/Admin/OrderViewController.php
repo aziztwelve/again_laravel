@@ -109,7 +109,14 @@ class OrderViewController extends Controller
         if ($client) {
             $clientStats = [
                 'orders_count' => $client->orders()->count(),
+                // Свои деньги: сумма заказов без части, оплаченной сертификатом.
                 'orders_total' => (float) $client->orders()->sum('total_amount'),
+                // Сертификатом: списания по заказам клиента минус возвраты при отмене.
+                'gift_card_total' => (float) \App\Models\GiftCard\GiftCardTransaction::query()
+                    ->whereIn('order_id', $client->orders()->select('id'))
+                    ->whereIn('type', ['usage', 'refund'])
+                    ->selectRaw("COALESCE(SUM(CASE WHEN type = 'usage' THEN amount ELSE -amount END), 0) as total")
+                    ->value('total'),
             ];
         }
 

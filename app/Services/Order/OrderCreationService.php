@@ -752,6 +752,10 @@ class OrderCreationService
     {
         try {
             $previousStatus = $order->status;
+            // Возврат из отмены: сертификат, которым оплачена часть заказа, списываем снова.
+            if ($previousStatus === OrderStatus::CANCELLED && ! $this->giftCardService->holdForOrder($order)) {
+                return false;
+            }
             $order->update([
                 'status' => $status,
                 'updated_at' => now(),
@@ -868,6 +872,10 @@ class OrderCreationService
                 'gift_card_amount' => $result['amount_used'],
                 'total_amount' => $result['order_total_after'],
             ]);
+
+            // Сертификат покрыл весь заказ: он оплачен уже при создании. Событие OrderPaid здесь не нужно —
+            // карты, подарок и МойСклад контроллеры запускают сами, письмо об оплате — notifyPaidByGiftCard().
+            Order::withoutEvents(fn () => $order->settleByGiftCard());
             //
             //            Log::info('Gift card applied to order in OrderCreationService', [
             //                'order_id' => $order->id,
@@ -885,6 +893,22 @@ class OrderCreationService
             ]);
 
             throw $e;
+        }
+    }
+
+    /** Сообщение «Оплата получена» по заказу, целиком оплаченному сертификатом. Вызывать после commit. */
+    public function notifyPaidByGiftCard(Order $order): void
+    {
+        try {
+            $order = $order->fresh();
+            if ($order?->isPaid() && $order->payment_id === Order::PAID_BY_GIFT_CARD) {
+                app(\App\Services\Notifications\OrderNotificationService::class)->notifyOrderPaid($order);
+            }
+        } catch (\Throwable $e) {
+            Log::error('Failed to queue the order paid notification', [
+                'order_id' => $order?->id,
+                'error' => $e->getMessage(),
+            ]);
         }
     }
 
@@ -952,19 +976,12 @@ class OrderCreationService
         }
 
         try {
-            $giftCard = $order->giftCard;
-
-            if ($giftCard) {
-                $this->giftCardService->refund(
-                    $giftCard,
-                    $order,
-                    $order->gift_card_amount
-                );
-
+            $returned = $this->giftCardService->releaseForOrder($order);
+            if ($returned > 0) {
                 Log::info('Gift card refunded on order cancellation', [
                     'order_id' => $order->id,
-                    'gift_card_id' => $giftCard->id,
-                    'refund_amount' => $order->gift_card_amount,
+                    'gift_card_id' => $order->gift_card_id,
+                    'refund_amount' => $returned,
                 ]);
             }
 

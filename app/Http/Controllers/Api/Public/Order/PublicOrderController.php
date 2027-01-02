@@ -191,6 +191,8 @@ class PublicOrderController extends Controller
             'promo_code'     => $order->promoCode ? [
                 'code' => $order->promoCode->code,
             ] : null,
+            // Часть заказа, оплаченная сертификатом: total_amount — уже остаток к оплате.
+            'gift_card_amount' => (float) $order->gift_card_amount,
             'delivery_cost' => (float) $order->delivery_cost,
             'delivery_method' => $deliveryMethodLabel,
             'delivery_target' => $deliveryTargetLabel,

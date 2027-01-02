@@ -27,6 +27,12 @@ use RuntimeException;
  */
 class YandexPayService
 {
+    /** Покупка сертификата в чеке: способ расчёта 3 «Аванс» (тег 1214), предмет расчёта 10 «Платёж» (тег 1212). */
+    private const RECEIPT_ADVANCE = ['paymentMethodType' => 3, 'paymentSubjectType' => 10];
+
+    /** Заказ, часть которого оплачена сертификатом: 1 «Предоплата 100 %» и 10 «Платёж». */
+    private const RECEIPT_PREPAID = ['paymentMethodType' => 1, 'paymentSubjectType' => 10];
+
     private const PROVIDER = 'yandexpay';
 
     /**
@@ -419,6 +425,7 @@ class YandexPayService
             $items[] = $this->cartItem('topup-'.$order->id.'-'.$payment->id, 'Доплата по заказу №'.($order->order_number ?? $order->id), 1, $topupAmount);
         }
 
+        $prepaid = ! $topup && $order->hasGiftCard() ? self::RECEIPT_PREPAID : [];
         foreach ($lines as $item) {
             /** @var OrderItem $item */
             $quantity = max(1, (int) $item->quantity);
@@ -436,7 +443,7 @@ class YandexPayService
                 $unitPrice + $unitDiscount,
                 $unitPrice,
                 $item->product?->receiptVat(),
-                (bool) $item->product?->isGiftCertificate(),
+                $item->product?->isGiftCertificate() ? self::RECEIPT_ADVANCE : $prepaid,
             );
         }
 
@@ -444,7 +451,7 @@ class YandexPayService
         $deliveryCost = $topup ? 0.0 : round((float) $order->delivery_cost, 2);
         if ($deliveryCost > 0) {
             $itemsTotal += $deliveryCost;
-            $items[] = $this->cartItem('delivery-'.$order->id, 'Доставка', 1, $deliveryCost);
+            $items[] = $this->cartItem('delivery-'.$order->id, 'Доставка', 1, $deliveryCost, receiptMarks: $prepaid);
         }
 
         $amount = $topup ? round((float) $payment->amount, 2) : round((float) $order->total_amount, 2);
@@ -504,7 +511,7 @@ class YandexPayService
         ?float $unitPrice = null,
         ?float $discountedUnitPrice = null,
         ?int $vatPercent = null,
-        bool $giftCertificate = false,
+        array $receiptMarks = [],
     ): array {
         $receiptTax = $this->taxCode($vatPercent) ?? config('payment.providers.yandexpay.receipt_tax');
 
@@ -518,10 +525,7 @@ class YandexPayService
             'total' => $this->money($total),
             // Ставку НДС отправляем только когда онлайн-касса включена в
             // кабинете: иначе Яндекс Пэй чек не формирует и поле не нужно.
-            // Подарочный сертификат — аванс: 3 «Аванс» (тег 1214), 10 «Платёж» (тег 1212).
-            'receipt' => filled($receiptTax)
-                ? ['tax' => (int) $receiptTax] + ($giftCertificate ? ['paymentMethodType' => 3, 'paymentSubjectType' => 10] : [])
-                : null,
+            'receipt' => filled($receiptTax) ? ['tax' => (int) $receiptTax] + $receiptMarks : null,
         ], static fn ($value) => $value !== null);
     }
 

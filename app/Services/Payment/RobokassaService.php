@@ -319,9 +319,12 @@ class RobokassaService
         $order->loadMissing(['items.product']);
         $defaultVat = (int) config('payment.providers.robokassa.receipt_vat', 5);
 
+        // Часть заказа оплачена сертификатом: «Предоплата 100 %» и «Платёж» во всех строках.
+        $prepaid = $order->hasGiftCard();
+
         $items = $order->items
             ->where('is_gift', false)
-            ->map(function ($item) use ($defaultVat): array {
+            ->map(function ($item) use ($defaultVat, $prepaid): array {
                 $quantity = max(1, (int) $item->quantity);
                 // Подарочный сертификат — аванс, а не продажа товара.
                 $certificate = (bool) $item->product?->isGiftCertificate();
@@ -331,8 +334,8 @@ class RobokassaService
                     'quantity' => $quantity,
                     // price — финальная цена единицы после скидок (см. Order::updateTotalAmount).
                     'sum' => round((float) $item->price * $quantity, 2),
-                    'payment_method' => $certificate ? 'advance' : 'full_payment',
-                    'payment_object' => $certificate ? 'payment' : 'commodity',
+                    'payment_method' => $certificate ? 'advance' : ($prepaid ? 'full_prepayment' : 'full_payment'),
+                    'payment_object' => $certificate || $prepaid ? 'payment' : 'commodity',
                     'tax' => $this->tax($item->product?->receiptVat() ?? $defaultVat),
                 ];
             })
@@ -345,8 +348,8 @@ class RobokassaService
                 'name' => 'Доставка',
                 'quantity' => 1,
                 'sum' => $deliveryCost,
-                'payment_method' => 'full_payment',
-                'payment_object' => 'service',
+                'payment_method' => $prepaid ? 'full_prepayment' : 'full_payment',
+                'payment_object' => $prepaid ? 'payment' : 'service',
                 'tax' => $this->tax($defaultVat),
             ]);
         }

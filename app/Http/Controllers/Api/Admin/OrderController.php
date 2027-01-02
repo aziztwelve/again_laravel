@@ -400,6 +400,8 @@ class OrderController extends Controller
                 ]);
             }
 
+            $this->orderCreationService->notifyPaidByGiftCard($order);
+
             // Выгружаем заказ в МойСклад сразу при создании (в т.ч. заказ,
             // созданный менеджером в админке), независимо от оплаты.
             \App\Jobs\SyncOrderToMoySkladJob::dispatch($order->id);
@@ -1266,6 +1268,8 @@ class OrderController extends Controller
             'reservation_expires_at',
             // Уникальный ключ оформления на сайте: с ним база не принимала копию.
             'checkout_idempotency_key',
+            // Сертификат списан по исходному заказу. В копии он был бы скидкой, за которую никто не заплатил.
+            'gift_card_id', 'gift_card_amount',
         ];
 
         // Используем getRawOriginal() чтобы получить сырые значения из БД
@@ -1319,6 +1323,9 @@ class OrderController extends Controller
         // Разовая ручная скидка действует только в своём заказе: в копии возвращаем цены и итог без неё.
         if ($order->items->contains(fn ($item) => (float) $item->manual_discount > 0)) {
             app(OrderManualDiscountService::class)->strip($newOrder);
+            $newOrder->updateTotalAmount();
+        } elseif ($order->hasGiftCard()) {
+            // В исходном итоге сертификат уже вычтен, копия стоит полную сумму.
             $newOrder->updateTotalAmount();
         }
 

@@ -269,6 +269,10 @@ class OrderUpdateService
                 if ($order->payment_status !== \App\Enums\PaymentStatus::PAID) {
                     $filteredData['reservation_expires_at'] = now()->addHours((int) config('abandoned_order.reservation_hours', 2));
                 }
+                // При отмене деньги вернулись на сертификат: списываем их снова, иначе заказ остался бы с ним бесплатно.
+                if (! app(\App\Services\GiftCard\GiftCardService::class)->holdForOrder($order)) {
+                    throw new \RuntimeException(self::GIFT_CARD_SPENT_MESSAGE);
+                }
             }
 
             $order->update($filteredData);
@@ -276,6 +280,7 @@ class OrderUpdateService
             // Промокод и акции: отменённый заказ их не занимает, возвращённый в работу занимает снова.
             if ($originalSnapshot['status'] !== OrderStatus::CANCELLED && $order->status === OrderStatus::CANCELLED) {
                 app(OrderUsageService::class)->release($order);
+                app(\App\Services\GiftCard\GiftCardService::class)->releaseForOrder($order);
             } elseif ($reopening) {
                 app(OrderUsageService::class)->retake($order);
             }
@@ -327,6 +332,8 @@ class OrderUpdateService
             app(OrderRecalculationService::class)->logBalanceChange($order, (float) $originalSnapshot['total_amount']);
             // Правка закрыла остаток: ссылка на доплату больше не нужна, снимаем метку.
             app(OrderTopupService::class)->closeIfSettled($order->fresh());
+            // После правки сертификата хватает на весь заказ: платить нечего, заказ оплачен.
+            $order->settleByGiftCard();
 
             // Если заказ уже выгружен в МойСклад: полная выгрузка нужна, только когда реально изменилось
             // то, что хранится в документе, — она заодно возвращает туда статус сайта. Если менялись лишь
@@ -1322,6 +1329,8 @@ class OrderUpdateService
 
     public const COMPOSITION_LOCKED_MESSAGE = 'Состав и сумма заказа не меняются со статуса «Отгружен». Верните заказ в работу или оформите новый.';
 
+    public const GIFT_CARD_SPENT_MESSAGE = 'Заказ нельзя вернуть в работу: на подарочном сертификате уже нет нужной суммы. Оформите новый заказ.';
+
     /** Закрыт ли состав заказа для правок по его статусу (для явных действий: добавить позицию, скидка). */
     public function isCompositionLocked(Order $order): bool
     {
@@ -1337,6 +1346,12 @@ class OrderUpdateService
      */
     public function compositionLockedReason(Order $order, array $data): ?string
     {
+        if ($order->status === OrderStatus::CANCELLED
+            && ($data['status'] ?? null) === OrderStatus::NEW->value
+            && ! app(\App\Services\GiftCard\GiftCardService::class)->canHoldForOrder($order)) {
+            return self::GIFT_CARD_SPENT_MESSAGE;
+        }
+
         if (! $this->isCompositionLocked($order) || ! $this->changesComposition($order, $data)) {
             return null;
         }
