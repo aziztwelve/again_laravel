@@ -232,6 +232,29 @@ class LinkChatToClientTest extends TestCase
         $this->getJson("/api/conversations/{$chat->id}/client-candidates?search=Ирина")->assertForbidden();
         $this->getJson("/api/clients/{$customer->id}/contacts")->assertForbidden();
         $this->postJson("/api/clients/{$customer->id}/contacts/primary", ['type' => 'email'])->assertForbidden();
+
+        $victim = $this->client();
+        $this->link($chat, $victim)->assertForbidden();
+        $this->postJson("/api/conversations/{$chat->id}/client/create", $new = [
+            'first_name' => 'А', 'last_name' => 'Б', 'phone' => '+79000009988', 'email' => 'new-'.uniqid().'@example.test',
+        ])->assertForbidden();
+        $this->assertNull($chat->fresh()->client_id);
+        $this->assertNull($victim->profile->fresh()->telegram_user_id);
+        $this->assertFalse(Client::where('email', $new['email'])->exists());
+    }
+
+    public function test_short_phone_does_not_pick_up_foreign_whatsapp_chat(): void
+    {
+        $chat = $this->chat('whatsapp', '79991234567@c.us');
+
+        foreach (['0', '123'] as $phone) {
+            $client = $this->client(['phone' => $phone]);
+            $this->getJson("/api/conversations/by-client/{$client->id}")->assertOk();
+            $this->assertNull($chat->fresh()->client_id);
+        }
+        $owner = $this->client(['phone' => '8 (999) 123-45-67']);
+        $this->getJson("/api/conversations/by-client/{$owner->id}")->assertOk();
+        $this->assertSame($owner->id, $chat->fresh()->client_id);
     }
 
     public function test_foreign_contact_cannot_be_made_primary(): void

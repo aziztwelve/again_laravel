@@ -334,6 +334,10 @@ class ConversationController extends Controller
      */
     public function attachClient(Request $request, Conversation $conversation)
     {
+        // Привязка записывает мессенджер в профиль, и туда идут уведомления по заказам:
+        // токену покупателя, который проходит auth:sanctum, она недоступна.
+        abort_unless($request->user() instanceof User, 403, 'Доступ запрещён');
+
         if ($conversation->client_id !== null) {
             return response()->json([
                 'message' => 'Клиент уже привязан к этому диалогу.',
@@ -366,6 +370,10 @@ class ConversationController extends Controller
      */
     public function createAndAttachClient(Request $request, Conversation $conversation)
     {
+        // Привязка записывает мессенджер в профиль, и туда идут уведомления по заказам:
+        // токену покупателя, который проходит auth:sanctum, она недоступна.
+        abort_unless($request->user() instanceof User, 403, 'Доступ запрещён');
+
         if ($conversation->client_id !== null) {
             return response()->json([
                 'message' => 'Клиент уже привязан к этому диалогу.',
