@@ -248,6 +248,20 @@ class OrderUpdateService
                 app(OrderManualDiscountService::class)->remove($order->refresh(), (int) $data['remove_manual_discount_id']);
             }
 
+            // Готовые скидки из списка: добавить, снять одну или все (OrderController::applyDiscount / removeDiscount).
+            if (! empty($data['attach_discount_id'])) {
+                $this->resolveDiscountService()->attach($order->refresh(), \App\Models\Discount::findOrFail($data['attach_discount_id']));
+                $order->refresh();
+            }
+            if (! empty($data['detach_discount_id'])) {
+                $this->resolveDiscountService()->detach($order->refresh(), (int) $data['detach_discount_id']);
+                $order->refresh();
+            }
+            if (! empty($data['detach_all_discounts'])) {
+                $this->resolveDiscountService()->detachAll($order->refresh());
+                $order->refresh();
+            }
+
             $reopening = $order->status === OrderStatus::CANCELLED
                 && ($filteredData['status'] ?? null) === OrderStatus::NEW->value;
             if ($reopening) {

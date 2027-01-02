@@ -1385,59 +1385,30 @@ class OrderController extends Controller
                 'message' => OrderUpdateService::COMPOSITION_LOCKED_MESSAGE,
             ], 422);
         }
-        $totalBefore = (float) $order->total_amount;
 
         $discount = \App\Models\Discount::find($request->discount_id);
         if (! $discount || ! $discount->isValid()) {
             return response()->json(['success' => false, 'message' => 'Скидка недоступна или истекла'], 400);
         }
 
-        try {
-            $service = app(\App\Services\Order\OrderDiscountService::class);
-
-            // Уже применена — отдадим осмысленное сообщение, но не падаем.
-            if ($order->appliedDiscounts()->where('discounts.id', $discount->id)->exists()) {
-                return response()->json([
-                    'success' => false,
-                    'message' => "Скидка «{$discount->name}» уже применена к заказу",
-                ], 409);
-            }
-
-            // Не привязываем скидку, которая в реальности даст 0 ₽:
-            // - discount_type='specific' без привязанных товаров,
-            // - 'category' без подходящих категорий,
-            // - либо та же Discount, что уже работает как auto на всех применимых позициях.
-            $reason = $service->checkApplicabilityReason($order, $discount);
-            if ($reason !== null) {
-                return response()->json([
-                    'success' => false,
-                    'message' => $reason,
-                ], 422);
-            }
-
-            $service->attach($order, $discount);
-
-            $fresh = $order->fresh();
-            app(\App\Services\Order\OrderRecalculationService::class)->logBalanceChange($fresh, $totalBefore);
-            app(OrderHistoryService::class)->logUpdated(
-                $order,
-                ['total_amount' => null],
-                ['total_amount' => $fresh->total_amount, 'discount_applied' => $discount->name]
-            );
-
+        // Уже применена — отдадим осмысленное сообщение, но не падаем.
+        if ($order->appliedDiscounts()->where('discounts.id', $discount->id)->exists()) {
             return response()->json([
-                'success'  => true,
-                'message'  => "Скидка «{$discount->name}» применена",
-                'discount' => ['id' => $discount->id, 'name' => $discount->name],
-            ]);
-        } catch (\Throwable $e) {
-            Log::error('applyDiscount failed', [
-                'order_id' => $order->id,
-                'error'    => $e->getMessage(),
-                'line'     => $e->getLine(),
-            ]);
-            return response()->json(['success' => false, 'message' => 'Ошибка при применении скидки'], 500);
+                'success' => false,
+                'message' => "Скидка «{$discount->name}» уже применена к заказу",
+            ], 409);
         }
+
+        // Не привязываем скидку, которая в реальности даст 0 ₽:
+        // - discount_type='specific' без привязанных товаров,
+        // - 'category' без подходящих категорий,
+        // - либо та же Discount, что уже работает как auto на всех применимых позициях.
+        $reason = app(\App\Services\Order\OrderDiscountService::class)->checkApplicabilityReason($order, $discount);
+        if ($reason !== null) {
+            return response()->json(['success' => false, 'message' => $reason], 422);
+        }
+
+        return $this->changeDiscounts($request, $order, ['attach_discount_id' => $discount->id], "Скидка «{$discount->name}» применена");
     }
 
     /**
@@ -1454,41 +1425,22 @@ class OrderController extends Controller
                 'message' => OrderUpdateService::COMPOSITION_LOCKED_MESSAGE,
             ], 422);
         }
-        $totalBefore = (float) $order->total_amount;
 
-        try {
-            $service = app(\App\Services\Order\OrderDiscountService::class);
-            $recalculation = app(\App\Services\Order\OrderRecalculationService::class);
-            $discountId = $request->input('discount_id');
-
-            if ($discountId) {
-                $ok = $service->detach($order, (int) $discountId);
-                if (! $ok) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Скидка не была применена к заказу',
-                    ], 404);
-                }
-                $recalculation->logBalanceChange($order->fresh(), $totalBefore);
-                return response()->json(['success' => true, 'message' => 'Скидка снята']);
-            }
-
-            $service->detachAll($order);
-            $recalculation->logBalanceChange($order->fresh(), $totalBefore);
-            return response()->json(['success' => true, 'message' => 'Все скидки сняты']);
-        } catch (\Throwable $e) {
-            Log::error('removeDiscount failed', [
-                'order_id' => $order->id,
-                'error'    => $e->getMessage(),
-            ]);
-            return response()->json(['success' => false, 'message' => 'Ошибка при снятии скидки'], 500);
+        $discountId = $request->input('discount_id');
+        if (! $discountId) {
+            return $this->changeDiscounts($request, $order, ['detach_all_discounts' => true], 'Все скидки сняты');
         }
+        if (! $order->appliedDiscounts()->where('discounts.id', (int) $discountId)->exists()) {
+            return response()->json(['success' => false, 'message' => 'Скидка не была применена к заказу'], 404);
+        }
+
+        return $this->changeDiscounts($request, $order, ['detach_discount_id' => (int) $discountId], 'Скидка снята');
     }
 
     /** Добавить разовую ручную скидку: название, значение, % или ₽. Действует только в этом заказе. */
     public function addManualDiscount(AddManualDiscountRequest $request, Order $order): JsonResponse
     {
-        return $this->changeManualDiscounts($request, $order, [
+        return $this->changeDiscounts($request, $order, [
             'add_manual_discounts' => [$request->validated()],
             'manual_discount_user_id' => $request->user()?->id,
         ], 'Скидка добавлена');
@@ -1501,11 +1453,11 @@ class OrderController extends Controller
             return $this->errorResponse('Такой скидки в заказе нет', 404);
         }
 
-        return $this->changeManualDiscounts($request, $order, ['remove_manual_discount_id' => $discount], 'Скидка снята');
+        return $this->changeDiscounts($request, $order, ['remove_manual_discount_id' => $discount], 'Скидка снята');
     }
 
     /** Через общий путь правки заказа: доставка, история, расчёты и МойСклад пересчитываются как обычно. */
-    private function changeManualDiscounts(Request $request, Order $order, array $change, string $message): JsonResponse
+    private function changeDiscounts(Request $request, Order $order, array $change, string $message): JsonResponse
     {
         if (! $this->orderAuthorizationService->canUpdate($request->user())) {
             return $this->errorResponse('Доступ запрещён', 403);
