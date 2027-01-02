@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\DB;
 
 /**
  * Использование промокода и акций заказом: отмена его возвращает, возврат заказа в работу — занимает снова.
+ * Копия заказа занимает промокод сама: скидка в ней остаётся, даже если исходный заказ отменят.
  * Сам заказ (промокод, цены, подарки) не меняется. Счётчики меняются ровно на число записей об использовании,
  * поэтому повторный вызов ничего не портит.
  */
@@ -47,7 +48,7 @@ class OrderUsageService
         $this->retakePromotions($order);
     }
 
-    private function retakePromoCode(Order $order): void
+    public function retakePromoCode(Order $order): void
     {
         $usages = fn () => PromoCodeUsage::where('order_id', $order->id)->where('promo_code_id', $order->promo_code_id);
         if (! $order->promo_code_id || $usages()->exists()) {

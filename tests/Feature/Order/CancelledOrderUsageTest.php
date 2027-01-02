@@ -146,4 +146,35 @@ class CancelledOrderUsageTest extends TestCase
         $this->setStatus('processing');
         $this->assertUsage(1, 5);
     }
+
+    public function test_a_copied_order_holds_the_promo_code_itself(): void
+    {
+        $copyId = $this->postJson('/api/orders/'.$this->order->id.'/duplicate')->assertOk()->json('order.id');
+
+        $usage = PromoCodeUsage::where('order_id', $copyId)->sole();
+        $this->assertSame($this->code->id, (int) $usage->promo_code_id);
+        $this->assertSame((int) $this->order->client_id, (int) $usage->client_id);
+        $this->assertEquals(100, (float) $usage->discount_amount);
+        $this->assertSame(6, (int) $this->code->fresh()->times_used);
+
+        // Исходный заказ отменили: скидка осталась в копии, код по-прежнему использован.
+        $this->setStatus('cancelled');
+        $this->assertSame([$copyId], $this->code->usages()->pluck('order_id')->all());
+        $this->assertSame(5, (int) $this->code->fresh()->times_used);
+
+        // Отменили и копию — код снова свободен.
+        $this->putJson('/api/orders/'.$copyId, ['status' => 'cancelled'])->assertOk();
+        $this->assertSame(0, $this->code->usages()->count());
+        $this->assertSame(4, (int) $this->code->fresh()->times_used);
+    }
+
+    public function test_a_copy_of_an_order_without_a_promo_code_records_nothing(): void
+    {
+        $this->order->update(['promo_code_id' => null, 'total_promo_discount' => 0]);
+
+        $copyId = $this->postJson('/api/orders/'.$this->order->id.'/duplicate')->assertOk()->json('order.id');
+
+        $this->assertSame(0, PromoCodeUsage::where('order_id', $copyId)->count());
+        $this->assertSame(5, (int) $this->code->fresh()->times_used);
+    }
 }

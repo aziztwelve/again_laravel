@@ -1242,7 +1242,7 @@ class OrderController extends Controller
 
     /**
      * Дублировать заказ: копируем все поля, позиции и адрес доставки.
-     * История, логи, бонусы, промокоды и платёжные данные не копируются.
+     * История, логи, бонусы и платёжные данные не копируются. Скидка по промокоду остаётся и считается его использованием.
      * Новый заказ получает статус "new", payment_status = "pending".
      */
     public function duplicate(Order $order): JsonResponse
@@ -1317,6 +1317,10 @@ class OrderController extends Controller
             app(OrderManualDiscountService::class)->strip($newOrder);
             $newOrder->updateTotalAmount();
         }
+
+        // Скидка промокода перешла в копию, значит код использован и ею: иначе после отмены исходного заказа
+        // клиент применил бы его ещё раз.
+        app(\App\Services\Order\OrderUsageService::class)->retakePromoCode($newOrder);
 
         // Копируем адрес доставки
         if ($order->address) {
