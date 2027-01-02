@@ -74,6 +74,7 @@ use App\Http\Controllers\Api\Admin\UnitController;
 use App\Http\Controllers\Api\Admin\UserController;
 use App\Http\Controllers\Api\Admin\YandexDeliverySettingsController;
 use App\Http\Controllers\Api\Admin\Utm\MarketingChannelController;
+use App\Http\Controllers\Api\Admin\TrafficSourcesController;
 use App\Http\Controllers\Api\Admin\Utm\UtmAnalyticsController;
 use App\Http\Controllers\Api\Admin\Utm\UtmLinkController;
 use App\Http\Controllers\Api\Admin\Utm\UtmTagController;
@@ -147,6 +148,10 @@ Route::prefix('/public')->group(function () {
         ->name('public.utm.track');
 
     Route::get('/settings/analytics', [AnalyticsSettingsController::class, 'getAnalyticsSettings']);
+
+    // Новый визит на сайт: источник перехода для заказа и раздела «Источники посещений».
+    Route::post('/visits', [\App\Http\Controllers\Api\Public\TrafficVisitController::class, 'store'])
+        ->middleware('throttle:60,1');
 
     Route::prefix('oto-banners')->name('public.oto-banners.')->group(function () {
 
@@ -924,6 +929,9 @@ Route::middleware(['auth:sanctum', 'staff'])->group(function () {
         Route::get('/chart', [FinancialAnalyticsController::class, 'weeklyAmount']);
         // UTM-аналитика: сводная таблица + pie + chart
         Route::get('/utm', [UtmAnalyticsController::class, 'index']);
+        // «Источники посещений»: визиты, заказы и оплаты по каналам
+        Route::get('/traffic-sources', [TrafficSourcesController::class, 'index']);
+        Route::get('/traffic-sources/details', [TrafficSourcesController::class, 'details']);
     });
 
     // Categories

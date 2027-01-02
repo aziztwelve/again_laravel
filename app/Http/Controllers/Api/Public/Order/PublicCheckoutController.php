@@ -20,6 +20,7 @@ use App\Services\Notifications\OrderNotificationService;
 use App\Services\Order\OrderCreationService;
 use App\Services\Order\OrderValidationService;
 use App\Services\PromoCode\PromoCodeValidationService;
+use App\Services\Traffic\TrafficVisitService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -142,6 +143,12 @@ class PublicCheckoutController extends Controller
             // UTM-атрибуция: метка пришла в куке от редирект-трекера /go/{slug}
             // (см. docs/tasks/utm-tracking.md, решение #2).
             $validated['utm_link_id'] = $this->resolveUtmLinkId($request);
+            // Откуда пришёл покупатель: последний визит по ключу из cookie. Только с сервера, не из запроса.
+            // Сбой учёта источников не должен мешать оформить заказ.
+            $validated['traffic'] = rescue(fn () => app(TrafficVisitService::class)->orderAttributes(
+                $request->cookie(TrafficVisitService::COOKIE),
+                $validated['utm_link_id'],
+            ), []);
 
             // 1. Промокод
             $promoCode = null;

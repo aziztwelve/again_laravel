@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Admin;
 
+use App\Enums\TrafficChannel;
 use App\Http\Controllers\Controller;
 use App\Models\Client;
 use App\Models\CdekOrder;
@@ -18,6 +19,7 @@ use App\Services\Order\OrderPaymentBalance;
 use App\Services\Order\OrderReceiptAmounts;
 use App\Services\Order\OrderUpdateService;
 use App\Services\Payment\PaymentRefundService;
+use App\Services\Traffic\TrafficSourceClassifier;
 use App\Services\Delivery\YandexDeliveryService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Response;
@@ -673,12 +675,22 @@ class OrderViewController extends Controller
             : null;
         $fromLink = $link?->orderUtmAttributes() ?? [];
 
+        // У заказов из InSales в utm_source лежит название источника («Яндекс»), а сами метки — в адресе входа.
+        $fromLanding = $order->landing_last
+            ? app(TrafficSourceClassifier::class)->utmFromUrl($order->landing_last)
+            : null;
+
         $utm = [];
         foreach (['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term'] as $key) {
-            $utm[$key] = $order->{$key} ?: ($fromLink[$key] ?? null);
+            $utm[$key] = $fromLanding !== null
+                ? ($fromLanding[$key] ?? null)
+                : ($order->{$key} ?: ($fromLink[$key] ?? null));
         }
 
         return [
+            'channel' => TrafficChannel::tryFrom((string) $order->traffic_channel)?->label(),
+            'subchannel' => $order->traffic_subchannel,
+            'referrer_domain' => $order->referrer_domain,
             'utm_link' => $link ? trim($link->name.($link->channel ? ' ('.$link->channel->name.')' : '')) : null,
             ...$utm,
             'ip_address' => $order->ip_address,

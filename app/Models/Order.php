@@ -60,6 +60,10 @@ class Order extends Model
         'utm_content',
         'utm_term',
         'utm_link_id',
+        // Канал перехода (App\Enums\TrafficChannel), подканал и сайт-источник.
+        'traffic_channel',
+        'traffic_subchannel',
+        'referrer_domain',
         'cart_id',
         'ip_address',
         'user_agent',

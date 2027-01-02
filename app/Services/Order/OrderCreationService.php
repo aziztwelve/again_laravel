@@ -110,6 +110,7 @@ class OrderCreationService
             // docs/tasks/utm-tracking.md, решение #2). NULL если перехода по
             // UTM-ссылке не было. Параметры метки (utm_source, utm_campaign, …)
             // копируются в заказ, иначе карточка заказа показывает пустой источник.
+            ...($orderData['traffic'] ?? []),
             ...$this->utmFieldsFor($orderData['utm_link_id'] ?? null),
             'utm_link_id' => $orderData['utm_link_id'] ?? null,
 

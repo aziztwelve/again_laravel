@@ -29,12 +29,14 @@ return Application::configure(basePath: dirname(__DIR__))
         // Куки, читаемые/ставящиеся на api-роутах (без EncryptCookies в группе):
         // - utm_link_id — UTM-атрибуция (см. docs/tasks/utm-tracking.md);
         // - guest_token — идентичность гостевой корзины (см. docs/tasks/universal-cart.md).
+        // - visitor_id — ключ посетителя для источников посещений (TrafficVisitService).
         // Исключаем из шифрования, чтобы значение одинаково читалось в любой
         // middleware-группе.
         $middleware->encryptCookies(except: [
             'utm_link_id',
             'guest_token',
             'recovery_cart_token',
+            'visitor_id',
         ]);
 
         // На api-группе по умолчанию нет cookie-middleware. Подключаем
