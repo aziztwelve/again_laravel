@@ -175,6 +175,10 @@ class PochtaShipmentService
         $locker = ($delivery['delivery_type'] ?? null) === 'postamat' ? $pvz : [];
         $point = $postamat ? $locker : ($locker ? [] : $pvz);
         $officeAddress = $point['address'] ?? null;
+        // Для покупателя город дописан к адресу постамата («Люберцы, …»), а здесь он в отдельном поле.
+        if ($officeAddress !== null && filled($point['city'] ?? null) && str_starts_with($officeAddress, $point['city'].', ')) {
+            $officeAddress = substr($officeAddress, strlen($point['city'].', '));
+        }
         $rawIndex = trim((string) ($point['code'] ?? ($postamat ? '' : ($delivery['destination']['index'] ?? $address?->postal_code ?? ''))));
         if (! $postamat && $locker && $rawIndex === (string) ($locker['code'] ?? '')) {
             $rawIndex = '';

@@ -1573,6 +1573,7 @@ class PochtaShipmentTest extends TestCase
         $draft = $this->service()->draft($order);
 
         $this->assertSame(['POSTAMAT', 'postamat', '990600', 'Люберцы', 'Московская обл'], [$draft['mail_type'], $draft['to'], $draft['address']['index'], $draft['address']['city'], $draft['address']['region']]);
+        $this->assertSame('Октябрьский пр-кт, 1', $draft['address']['line']);
         $this->service()->create($order, ['mail_type' => $draft['mail_type'], 'mass' => $draft['mass'], 'declared_value' => $draft['declared_value'], 'recipient' => $draft['recipient'], 'address' => $draft['address']]);
         $payload = $this->sentBodies('PUT', '/2.0/user/backlog')[0][0];
         $this->assertSame(['COMBINED_WITH_DECLARED_VALUE', ['delivery-point-index' => '990600'], 'Люберцы', 'DEMAND'], [$payload['mail-category'], $payload['ecom-data'], $payload['place-to'], $payload['address-type-to']]);
