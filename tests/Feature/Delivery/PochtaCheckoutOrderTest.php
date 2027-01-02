@@ -103,6 +103,38 @@ class PochtaCheckoutOrderTest extends TestCase
         ]))->assertStatus(422);
     }
 
+    private function postamatData(array $pvz = []): array
+    {
+        return ['provider' => 'pochta', 'delivery_type' => 'postamat', 'tariff_code' => 'ONLINE_PARCEL', 'price' => 1,
+            'destination' => ['index' => '990600', 'city' => 'Москва', 'country_code' => 'RU'],
+            'pvz' => $pvz + ['code' => '990600', 'type' => 'ПОЧТОМАТ', 'address' => 'Люберцы, Октябрьский пр-кт, 1', 'city' => 'Люберцы', 'region' => 'Московская обл', 'coordinates' => [37.9, 55.67]]];
+    }
+
+    public function test_postamat_order_keeps_the_locker_and_pochta_price_despite_pickup_free_shipping(): void
+    {
+        $this->fakePochta();
+        $method = $this->method('russian_post_postamat', 'Почта РФ: Постамат');
+        // Правило без службы, «ПВЗ»: у СДЭК и Яндекса оно распространяется и на постаматы.
+        \App\Models\FreeShippingRule::create(['name' => 'ПВЗ бесплатно', 'is_active' => true, 'min_order_amount' => 1, 'delivery_types' => ['pickup']]);
+
+        $order = Order::findOrFail($this->postJson('/api/public/orders', $this->payload($method, $this->postamatData()))->assertCreated()->json('order.id'));
+
+        $this->assertSame(['postamat', '990600', 'Люберцы', 'Московская обл'], [$order->delivery_data['delivery_type'], $order->delivery_data['pvz']['code'], $order->delivery_data['pvz']['city'], $order->delivery_data['pvz']['region']]);
+        $this->assertSame([438.0, 438.0], [(float) $order->delivery_data['price'], (float) $order->delivery_cost]);
+        $this->assertSame('7 дней', $order->deliveryTerm()['days'], 'Срок для «Интервала» в админке и личного кабинета.');
+        $message = app(\App\Services\Notifications\OrderMessageBuilder::class)->buildOrderPaid($order)['message'];
+        $this->assertStringContainsString('Постамат Почты России: Люберцы, Октябрьский пр-кт, 1, номер 990600', $message);
+    }
+
+    public function test_postamat_order_without_a_locker_or_with_another_one_is_rejected(): void
+    {
+        $this->fakePochta();
+        $method = $this->method('russian_post_postamat', 'Почта РФ: Постамат');
+
+        $this->postJson('/api/public/orders', $this->payload($method, \Illuminate\Support\Arr::except($this->postamatData(), ['pvz'])))->assertStatus(422);
+        $this->postJson('/api/public/orders', $this->payload($method, $this->postamatData(['code' => '990601'])))->assertStatus(422);
+    }
+
     public function test_courier_order_keeps_postal_index_found_by_address(): void
     {
         $this->fakePochta();

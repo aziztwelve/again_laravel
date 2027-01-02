@@ -192,10 +192,11 @@ class OrderMessageBuilder
             $address = OrderMessageText::address($order, $pickup);
             $label = $pickup ? 'Пункт выдачи: ' : 'Адрес доставки: ';
             if ($pickup && data_get($order->delivery_data, 'provider') === 'pochta') {
-                $label = 'Отделение Почты России: ';
+                $postamat = data_get($order->delivery_data, 'delivery_type') === 'postamat';
+                $label = $postamat ? 'Постамат Почты России: ' : 'Отделение Почты России: ';
                 $index = data_get($order->delivery_data, 'pvz.code');
                 if ($address && filled($index)) {
-                    $address .= ", индекс {$index}";
+                    $address .= $postamat ? ", номер {$index}" : ", индекс {$index}";
                 }
             }
             $blocks[] = array_values(array_filter([

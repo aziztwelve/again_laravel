@@ -16,7 +16,7 @@ use RuntimeException;
 /**
  * Почта России: расчёт доставки и поиск отделений для чекаута.
  *
- * Способы доставки (коды из delivery_methods): russian_post_office, russian_post_courier,
+ * Способы доставки (коды из delivery_methods): russian_post_office, russian_post_postamat, russian_post_courier,
  * international_pickup, international_courier. Виды отправлений каждого способа
  * лежат в config/services.php → pochta.methods.
  *
@@ -25,11 +25,11 @@ use RuntimeException;
 class PochtaDeliveryService extends DeliveryService
 {
     /** Коды способов доставки (delivery_methods.code), которые обслуживает этот сервис. */
-    public const METHOD_CODES = ['russian_post_office', 'russian_post_courier', 'international_pickup', 'international_courier'];
+    public const METHOD_CODES = ['russian_post_office', 'russian_post_postamat', 'russian_post_courier', 'international_pickup', 'international_courier'];
 
     /**
      * Куда можно адресовать обычную посылку и получить тариф. Почтоматы для неё API оценивает нулём: туда едет
-     * отдельная «комбинированная» категория, и выбирает почтомат пока только менеджер (см. postamats()).
+     * отдельная «комбинированная» категория (способ russian_post_postamat, вид POSTAMAT).
      */
     private const OFFICE_TYPES = ['ГОПС', 'СОПС'];
 
@@ -37,6 +37,12 @@ class PochtaDeliveryService extends DeliveryService
 
     /** Сколько почтоматов показывать менеджеру: от ближайшего к адресу. */
     private const MAX_POSTAMATS = 300;
+
+    /** Сколько почтоматов показывать покупателю: в Москве и рядом их около 1400, половина временно закрыта. */
+    private const MAX_CITY_POSTAMATS = 2000;
+
+    /** Способы, где покупатель выбирает точку на карте: посылка ждёт его там, улица и дом получателя не нужны. */
+    public const POINT_TYPES = ['office', 'postamat'];
 
     private const ADDRESS_QUALITY_OK = ['GOOD', 'POSTAL_BOX', 'ON_DEMAND'];
 
@@ -123,7 +129,7 @@ class PochtaDeliveryService extends DeliveryService
             return [];
         }
         $scope = ($method['international'] ?? false) ? 'intl' : 'ru';
-        $chosen = ($method['delivery_type'] ?? null) === 'office' ? 'office' : 'address';
+        $chosen = in_array($method['delivery_type'] ?? null, self::POINT_TYPES, true) ? 'office' : 'address';
 
         return array_map(
             fn (array $type) => ['to' => $type['to'] ?? $chosen, 'applies' => $type['scope'] === $scope] + $type,
@@ -243,6 +249,10 @@ class PochtaDeliveryService extends DeliveryService
             : ['index-to' => $this->domesticIndex($method, $destination)];
 
         $parcel = $this->parcel($items);
+        // Почта считает тариф и для посылки, которая в ячейку не войдёт: проверяем размер сами.
+        if (($method['delivery_type'] ?? null) === 'postamat' && self::lockerSize($parcel['dimension']) === null) {
+            throw new InvalidArgumentException('Заказ не помещается в ячейку постамата. Выберите доставку в отделение или курьером.');
+        }
         $tariffs = [];
         $lastError = null;
 
@@ -353,9 +363,9 @@ class PochtaDeliveryService extends DeliveryService
             throw new InvalidArgumentException('Выбранный вариант доставки Почтой России больше недоступен. Выберите другой.');
         }
 
-        $office = ($method['delivery_type'] ?? null) === 'office' ? (array) ($delivery['pvz'] ?? []) : null;
+        $office = in_array($method['delivery_type'] ?? null, self::POINT_TYPES, true) ? (array) ($delivery['pvz'] ?? []) : null;
         if ($office !== null && preg_replace('/\D/', '', (string) ($office['code'] ?? '')) !== preg_replace('/\D/', '', (string) ($destination['index'] ?? ''))) {
-            throw new InvalidArgumentException('Выберите отделение Почты России.');
+            throw new InvalidArgumentException($this->choosePointText($method));
         }
 
         return array_filter([
@@ -372,6 +382,9 @@ class PochtaDeliveryService extends DeliveryService
                 'code' => (string) $office['code'],
                 'type' => $office['type'] ?? null,
                 'address' => $office['address'] ?? null,
+                // Почтомат может стоять в соседнем городе: отправление оформляется на его город, а не на город покупателя.
+                'city' => $office['city'] ?? null,
+                'region' => $office['region'] ?? null,
                 'coordinates' => $office['coordinates'] ?? null,
             ], fn ($value) => $value !== null) : null,
         ], fn ($value) => $value !== null);
@@ -388,6 +401,32 @@ class PochtaDeliveryService extends DeliveryService
      */
     public function offices(string $city, ?float $latitude = null, ?float $longitude = null, int $limit = self::MAX_OFFICES): array
     {
+        return $this->pointsNear($city, $latitude, $longitude, $limit, self::OFFICE_TYPES);
+    }
+
+    /**
+     * Почтоматы населённого пункта для чекаута, от ближайшего к центру. В адресе Почты только улица, поэтому
+     * у почтомата из соседнего города город дописан: иначе покупатель не поймёт, куда ехать.
+     *
+     * @return array<int, array<string, mixed>>
+     *
+     * @throws RuntimeException API Почты недоступен или населённый пункт не найден на карте
+     */
+    public function cityPostamats(string $city, ?float $latitude = null, ?float $longitude = null): array
+    {
+        return array_map(function (array $point) use ($city) {
+            if ($point['city'] !== '' && mb_stripos($city, $point['city']) === false) {
+                $point['address'] = $point['city'].', '.$point['address'];
+            }
+
+            return $point;
+        }, $this->pointsNear($city, $latitude, $longitude, self::MAX_CITY_POSTAMATS, self::POSTAMAT_TYPES));
+    }
+
+    /** @param  array<int, string>  $types */
+    private function pointsNear(string $city, ?float $latitude, ?float $longitude, int $limit, array $types): array
+    {
+        $postamats = $types === self::POSTAMAT_TYPES;
         if (! $this->enabled()) {
             throw new RuntimeException('Интеграция Почты России не настроена.');
         }
@@ -400,16 +439,21 @@ class PochtaDeliveryService extends DeliveryService
         }
 
         if ($latitude === null || $longitude === null) {
+            if ($postamats) {
+                throw new RuntimeException('Не удалось найти населённый пункт на карте. Попробуйте позже или выберите доставку в отделение.');
+            }
+
             return $this->officesByAddress($city, $limit);
         }
 
-        $key = sprintf('pochta:offices:v2:%.3f:%.3f:%d', $latitude, $longitude, $limit);
+        $key = sprintf('pochta:%s:v2:%.3f:%.3f:%d', $postamats ? 'city-postamats' : 'offices', $latitude, $longitude, $limit);
         if (($cached = Cache::get($key)) !== null) {
             return $cached;
         }
 
         $offices = [];
-        foreach (self::SEARCH_RADII as $radius) {
+        // За почтоматом дальше 40 км никто не поедет, а отделение в глубинке бывает и дальше.
+        foreach ($postamats ? [self::SEARCH_RADII[0]] : self::SEARCH_RADII as $radius) {
             $result = $this->client->request('GET', '/postoffice/1.0/nearby', query: [
                 'latitude' => $latitude,
                 'longitude' => $longitude,
@@ -418,9 +462,9 @@ class PochtaDeliveryService extends DeliveryService
                 'search-radius' => $radius,
             ]);
             if (! $result['successful']) {
-                throw new RuntimeException('Не удалось получить список отделений Почты России.');
+                throw new RuntimeException(sprintf('Не удалось получить список %s Почты России.', $postamats ? 'постаматов' : 'отделений'));
             }
-            $offices = $this->mapOffices((array) $result['data'], $limit);
+            $offices = $this->mapOffices((array) $result['data'], $limit, $types);
             if ($offices) {
                 break;
             }
@@ -593,7 +637,7 @@ class PochtaDeliveryService extends DeliveryService
             fn ($item) => $item !== null && $item !== '',
         );
 
-        if ($type === 'office') {
+        if (in_array($type, self::POINT_TYPES, true)) {
             // Отделение определяется индексом; без нового индекса выбранное раньше уже не подходит.
             if ($index !== null) {
                 $delivery['pvz'] = ['code' => $index, 'address' => $address];
@@ -608,9 +652,9 @@ class PochtaDeliveryService extends DeliveryService
     private function domesticIndex(array $method, array $destination): string
     {
         $index = preg_replace('/\D/', '', (string) ($destination['index'] ?? ''));
-        if (($method['delivery_type'] ?? null) === 'office') {
+        if (in_array($method['delivery_type'] ?? null, self::POINT_TYPES, true)) {
             if (strlen($index) !== 6) {
-                throw new InvalidArgumentException('Выберите отделение Почты России.');
+                throw new InvalidArgumentException($this->choosePointText($method));
             }
 
             return $index;
@@ -631,6 +675,11 @@ class PochtaDeliveryService extends DeliveryService
         }
 
         return $found;
+    }
+
+    private function choosePointText(array $method): string
+    {
+        return ($method['delivery_type'] ?? null) === 'postamat' ? 'Выберите постамат Почты России.' : 'Выберите отделение Почты России.';
     }
 
     private function countryCode(string $iso2): int
@@ -807,6 +856,10 @@ class PochtaDeliveryService extends DeliveryService
             if (! in_array($office['type-code'] ?? null, $types, true)
                 || ($office['is-closed'] ?? false) || ($office['is-temporary-closed'] ?? false) || ($office['is-private-category'] ?? false)
                 || ! filled($office['postal-code'] ?? null) || ! isset($office['latitude'], $office['longitude'])) {
+                continue;
+            }
+            // Постамат без адреса покупателю не выбрать: непонятно, куда ехать.
+            if ($types === self::POSTAMAT_TYPES && blank($office['address-source'] ?? null)) {
                 continue;
             }
             // Индекс — ключ отделения в списке витрины: повтор (два объекта с одним индексом) оставляем один раз.

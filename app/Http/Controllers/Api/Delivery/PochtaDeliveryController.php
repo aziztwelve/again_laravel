@@ -17,6 +17,17 @@ class PochtaDeliveryController
     /** GET /api/public/delivery/pochta/offices?city=...[&latitude=..&longitude=..] */
     public function offices(Request $request): JsonResponse
     {
+        return $this->points($request, 'offices', 'offices');
+    }
+
+    /** GET /api/public/delivery/pochta/postamats?city=...[&latitude=..&longitude=..] */
+    public function postamats(Request $request): JsonResponse
+    {
+        return $this->points($request, 'cityPostamats', 'postamats');
+    }
+
+    private function points(Request $request, string $method, string $key): JsonResponse
+    {
         if (! PochtaDeliveryService::visibleTo($request->user('sanctum'))) {
             return response()->json(['success' => false, 'message' => 'Доставка Почтой России пока недоступна.'], 403);
         }
@@ -28,16 +39,16 @@ class PochtaDeliveryController
         ]);
 
         try {
-            $offices = $this->service->offices(
+            $points = $this->service->{$method}(
                 $data['city'],
                 isset($data['latitude']) ? (float) $data['latitude'] : null,
                 isset($data['longitude']) ? (float) $data['longitude'] : null,
             );
         } catch (RuntimeException $exception) {
-            return response()->json(['success' => false, 'message' => $exception->getMessage(), 'offices' => []], 503);
+            return response()->json(['success' => false, 'message' => $exception->getMessage(), $key => []], 503);
         }
 
-        return response()->json(['success' => true, 'offices' => $offices]);
+        return response()->json(['success' => true, $key => $points]);
     }
 
     /** POST /api/public/delivery/pochta/calculate */
@@ -48,7 +59,7 @@ class PochtaDeliveryController
         }
 
         $data = $request->validate([
-            'delivery_method_code' => 'required|string|in:russian_post_office,russian_post_courier,international_pickup,international_courier',
+            'delivery_method_code' => 'required|string|in:'.implode(',', PochtaDeliveryService::METHOD_CODES),
             'destination' => 'required|array',
             'destination.index' => 'nullable|string|max:20',
             'destination.city' => 'nullable|string|max:255',

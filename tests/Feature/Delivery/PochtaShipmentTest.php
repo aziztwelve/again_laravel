@@ -1556,6 +1556,97 @@ class PochtaShipmentTest extends TestCase
         $this->postJson('/api/pochta/settings', ['extra_days' => 99, 'vat_percent' => 5])->assertStatus(422);
     }
 
+    // ------------------------------------------------------------------ постамат с сайта и статус «Доставлен» (2 января 2027)
+
+    private function postamatOrder(array $extra = [], string $code = 'russian_post_postamat'): Order
+    {
+        return $this->order($code, $extra + ['delivery_data' => ['provider' => 'pochta', 'delivery_type' => 'postamat', 'tariff_code' => 'ONLINE_PARCEL',
+            'destination' => ['index' => '990600', 'city' => 'Москва', 'country_code' => 'RU'],
+            'pvz' => ['code' => '990600', 'address' => 'Люберцы, Октябрьский пр-кт, 1', 'city' => 'Люберцы', 'region' => 'Московская обл']]], ['postal_code' => '990600', 'city' => 'Москва', 'region' => 'Москва']);
+    }
+
+    public function test_postamat_chosen_on_the_site_is_ready_to_send(): void
+    {
+        $this->creatable();
+        $order = $this->postamatOrder();
+
+        $draft = $this->service()->draft($order);
+
+        $this->assertSame(['POSTAMAT', 'postamat', '990600', 'Люберцы', 'Московская обл'], [$draft['mail_type'], $draft['to'], $draft['address']['index'], $draft['address']['city'], $draft['address']['region']]);
+        $this->service()->create($order, ['mail_type' => $draft['mail_type'], 'mass' => $draft['mass'], 'declared_value' => $draft['declared_value'], 'recipient' => $draft['recipient'], 'address' => $draft['address']]);
+        $payload = $this->sentBodies('PUT', '/2.0/user/backlog')[0][0];
+        $this->assertSame(['COMBINED_WITH_DECLARED_VALUE', ['delivery-point-index' => '990600'], 'Люберцы', 'DEMAND'], [$payload['mail-category'], $payload['ecom-data'], $payload['place-to'], $payload['address-type-to']]);
+        $this->assertNotEmpty($payload['dimension-type']);
+    }
+
+    public function test_locker_index_is_not_reused_after_the_method_is_changed(): void
+    {
+        Http::fake($this->point());
+
+        $this->assertSame('', $this->service()->draft($this->postamatOrder([], 'russian_post_courier'))['address']['index']);
+        $this->assertSame('', $this->service()->draft($this->order('russian_post_postamat'))['address']['index'], 'Индекс дома не выдаём за постамат.');
+    }
+
+    /** @return array<string, array{0: string, 1: array<string, mixed>, 2: string}> */
+    public static function deliveredCases(): array
+    {
+        $given = ['last-oper-type' => 'GIVING', 'last-oper-attr' => 'GIVING_RECIPIENT', 'human-operation-name' => 'Получено адресатом'];
+
+        return [
+            'отгружен' => ['shipped', $given, 'delivered'],
+            'иностранная почта' => ['shipped', ['last-oper-type' => 'ACCEPTING', 'human-operation-name' => 'Получено'], 'delivered'],
+            'нашли уже вручённой' => ['processing', $given, 'delivered'],
+            'отменён' => ['cancelled', $given, 'cancelled'],
+            'возврат оплаты' => ['return_payment', $given, 'return_payment'],
+            'вернулось отправителю' => ['shipped', ['last-oper-type' => 'GIVING', 'last-oper-attr' => 'GIVING_SENDER', 'human-operation-name' => 'Получено отправителем'], 'shipped'],
+            'в пути' => ['shipped', ['last-oper-type' => 'PROCESSING', 'human-operation-name' => 'Сортировка'], 'shipped'],
+            'лежит в постамате' => ['shipped', ['last-oper-type' => 'PROCESSING', 'human-operation-name' => 'Получено в почтомате'], 'shipped'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('deliveredCases')]
+    public function test_order_is_delivered_only_when_the_recipient_has_the_parcel(string $was, array $info, string $becomes): void
+    {
+        $order = $this->order('russian_post_office', ['status' => $was]);
+        $shipment = $this->created($order, 301);
+        $this->remote(301, $info + ['batch-status' => 'SENT']);
+
+        $this->service()->syncShipment($shipment);
+
+        $this->assertSame($becomes, $order->fresh()->status->value);
+        if ($becomes === 'delivered') {
+            $this->assertNotNull($shipment->fresh()->tracking_finished_at, 'Статус сохранился без ошибки.');
+        }
+    }
+
+    public function test_parcel_waiting_in_the_locker_is_followed_until_it_is_taken(): void
+    {
+        $order = $this->postamatOrder(['status' => 'shipped']);
+        $shipment = $this->created($order, 302);
+        $row = ['id' => 302, 'barcode' => '80200000000302', 'batch-name' => '5302', 'batch-status' => 'SENT', 'mail-type' => 'ONLINE_PARCEL'];
+        Http::fake(['*/1.0/shipment/302' => Http::sequence()
+            ->push($row + ['last-oper-type' => 'PROCESSING', 'human-operation-name' => 'Получено в почтомате'])
+            ->push($row + ['last-oper-type' => 'GIVING', 'last-oper-attr' => 'GIVING_RECIPIENT', 'human-operation-name' => 'Вручение адресату через почтомат'])]);
+
+        $this->service()->syncShipment($shipment);
+        $this->assertSame(['in_transit', null, 'shipped'], [$shipment->refresh()->post_status, $shipment->tracking_finished_at, $order->fresh()->status->value]);
+
+        $this->service()->syncShipment($shipment);
+        $this->assertSame(['delivered', 'delivered'], [$shipment->refresh()->post_status, $order->fresh()->status->value]);
+        $this->assertNotNull($shipment->tracking_finished_at);
+    }
+
+    public function test_cdek_locker_left_in_the_order_is_not_taken_for_a_pochta_one(): void
+    {
+        Http::fake($this->point());
+        $cdek = ['delivery_data' => ['provider' => 'cdek', 'delivery_type' => 'postamat', 'tariff_code' => 368, 'pvz' => ['code' => 'MSK123456', 'address' => 'Тверская, 1']]];
+
+        $draft = $this->service()->draft($this->order('russian_post_postamat', $cdek));
+
+        $this->assertSame(['POSTAMAT', ''], [$draft['mail_type'], $draft['address']['index']]);
+        $this->assertSame('630099', $this->service()->draft($this->order('russian_post_courier', $cdek))['address']['index'], 'Курьеру остаётся индекс адреса.');
+    }
+
     public function test_documents_endpoint_returns_the_pdf(): void
     {
         Sanctum::actingAs(User::factory()->create());

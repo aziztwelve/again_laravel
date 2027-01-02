@@ -47,7 +47,9 @@ class OrderMessageText
 
         // На чекауте в «город» иногда записана вся строка («Жуковский, городской округ Жуковский, Московская
         // область, Россия»): берём только название города до первой запятой.
-        $city = trim(explode(',', (string) ($order->address?->city ?: data_get($delivery, 'destination.city')))[0]);
+        // Постамат Почты может стоять в соседнем городе: тогда город берём у него.
+        $pointCity = $pickup ? (string) data_get($delivery, 'pvz.city') : '';
+        $city = trim(explode(',', $pointCity ?: (string) ($order->address?->city ?: data_get($delivery, 'destination.city')))[0]);
         $street = trim((string) ($pickup
             ? data_get($delivery, 'pvz.address')
             : ($order->address?->address ?: data_get($delivery, 'destination.address'))));

@@ -71,6 +71,13 @@ class DeliveryMethodSeeder extends Seeder
                 'settings' => ['kind' => 'pickup', 'company' => 'pochta'],
             ],
             [
+                'code' => 'russian_post_postamat',
+                'name' => 'Почта РФ: Постамат',
+                'description' => 'Получение в постамате Почты России',
+                'provider_class' => $pochta,
+                'settings' => ['kind' => 'postamat', 'company' => 'pochta'],
+            ],
+            [
                 'code' => 'russian_post_courier',
                 'name' => 'Почта РФ: Курьер',
                 'description' => 'Курьерская доставка Почтой России',

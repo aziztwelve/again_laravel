@@ -193,6 +193,48 @@ class PochtaDeliveryTest extends TestCase
         Http::assertSent(fn (Request $request) => str_contains($request->url(), 'top=3000') && str_contains($request->url(), 'search-radius=40'));
     }
 
+    public function test_postamat_tariff_uses_the_combined_category(): void
+    {
+        Http::fake(['*/1.0/tariff' => Http::response($this->tariffResponse())]);
+
+        $tariffs = app(PochtaDeliveryService::class)->calculateTariffs('russian_post_postamat', ['index' => '990514'], $this->items());
+
+        $this->assertSame(['ONLINE_PARCEL', 'Постамат', 438.0], [$tariffs[0]['tariff_code'], $tariffs[0]['display_name'], $tariffs[0]['price']]);
+        Http::assertSent(fn (Request $request) => $request['mail-category'] === 'COMBINED_WITH_DECLARED_VALUE' && (string) $request['index-to'] === '990514');
+    }
+
+    public function test_order_that_does_not_fit_a_locker_is_refused_without_asking_pochta(): void
+    {
+        Http::fake();
+        $big = [['name' => 'Большая коробка', 'weight' => 1, 'length' => 60, 'width' => 40, 'height' => 40, 'price' => 1000, 'quantity' => 1]];
+
+        $this->postJson('/api/public/delivery/pochta/calculate', ['delivery_method_code' => 'russian_post_postamat', 'destination' => ['index' => '990514'], 'items' => $big])
+            ->assertStatus(422)->assertJsonPath('message', 'Заказ не помещается в ячейку постамата. Выберите доставку в отделение или курьером.');
+        Http::assertNothingSent();
+    }
+
+    public function test_postamat_must_be_selected_before_the_tariff(): void
+    {
+        Http::fake();
+        $this->expectExceptionMessage('Выберите постамат Почты России.');
+
+        app(PochtaDeliveryService::class)->calculateTariffs('russian_post_postamat', ['city' => 'Москва', 'address' => 'Тверская, 1'], $this->items());
+    }
+
+    public function test_city_postamats_are_listed_with_the_town_when_it_differs(): void
+    {
+        $point = fn (string $code, string $type, string $city) => ['postal-code' => $code, 'type-code' => $type, 'address-source' => 'Ленина ул, 1', 'settlement' => $city,
+            'region' => 'Московская обл', 'latitude' => 55.75, 'longitude' => 37.62, 'distance' => 900.0, 'is-closed' => false, 'working-hours' => []];
+        Http::fake(['*/postoffice/1.0/nearby*' => Http::response([$point('990514', 'ПОЧТОМАТ', 'Москва'), $point('109012', 'ГОПС', 'Москва'), $point('990600', 'ПОЧТОМАТ', 'Люберцы'),
+            ['address-source' => ''] + $point('990700', 'ПОЧТОМАТ', ''), ['is-temporary-closed' => true] + $point('990800', 'ПОЧТОМАТ', 'Москва')])]);
+
+        $points = $this->getJson('/api/public/delivery/pochta/postamats?city='.urlencode('Москва, Россия').'&latitude=55.7558&longitude=37.6173')->assertOk()->json('postamats');
+
+        $this->assertSame([['990514', 'Ленина ул, 1', 'Москва'], ['990600', 'Люберцы, Ленина ул, 1', 'Люберцы']], array_map(fn ($p) => [$p['code'], $p['address'], $p['city']], $points));
+        // Списки отделений и постаматов одной точки не смешиваются в кэше.
+        $this->assertSame(['109012'], array_column(app(PochtaDeliveryService::class)->offices('Москва', 55.7558, 37.6173), 'code'));
+    }
+
     public function test_calculate_endpoint_returns_422_with_message_when_office_is_not_selected(): void
     {
         Http::fake();

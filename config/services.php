@@ -160,6 +160,14 @@ return [
                     ['mail_type' => 'ONLINE_PARCEL', 'name' => 'Посылка онлайн', 'declared' => true],
                 ],
             ],
+            // Категория «комбинированная»: с обычной Почта оценивает почтоматы нулём.
+            'russian_post_postamat' => [
+                'delivery_type' => 'postamat',
+                'international' => false,
+                'products' => [
+                    ['mail_type' => 'ONLINE_PARCEL', 'name' => 'Постамат', 'declared' => true, 'combined' => true],
+                ],
+            ],
             'russian_post_courier' => [
                 'delivery_type' => 'courier',
                 'international' => false,

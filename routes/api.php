@@ -292,6 +292,7 @@ Route::prefix('/public')->group(function () {
         // Почта России (API «Отправка»): поиск отделений и расчёт для чекаута.
         Route::prefix('pochta')->name('pochta.')->group(function () {
             Route::get('/offices', [PochtaDeliveryController::class, 'offices'])->middleware('throttle:60,1')->name('offices');
+            Route::get('/postamats', [PochtaDeliveryController::class, 'postamats'])->middleware('throttle:60,1')->name('postamats');
             Route::post('/calculate', [PochtaDeliveryController::class, 'calculate'])->middleware('throttle:60,1')->name('calculate');
         });
 

@@ -28,7 +28,8 @@ use Throwable;
  * пока оно в «Новых»; партию Почта не отменяет, поэтому её формирование — отдельное подтверждаемое действие.
  *
  * Трек (ШПИ) попадает в заказ и к клиенту, а заказ получает «Отгружен», только когда партию приняли в отделении
- * (статус партии ACCEPTED/SENT): до этого посылка ещё у нас.
+ * (статус партии ACCEPTED/SENT): до этого посылка ещё у нас. Когда Почта вручила посылку получателю, заказ
+ * становится «Доставлен»; возврат статус заказа не меняет: что с ним делать, решает менеджер.
  */
 class PochtaShipmentService
 {
@@ -148,6 +149,7 @@ class PochtaShipmentService
         $method = (array) $this->delivery->setting('methods.'.$code, []);
         $international = (bool) ($method['international'] ?? false);
         $office = ($method['delivery_type'] ?? null) === 'office';
+        $postamat = ($method['delivery_type'] ?? null) === 'postamat';
         $delivery = is_array($order->delivery_data) ? $order->delivery_data : [];
         $address = $order->address;
         $profile = $order->client?->profile;
@@ -157,7 +159,8 @@ class PochtaShipmentService
         $products = $this->delivery->shipmentTypes($code);
         // По умолчанию — вид, который выбрал покупатель; если его нет, первый подходящий по весу из видов этого способа.
         $fits = fn (?array $product) => $product && (! isset($product['max_mass']) || $parcel['mass'] <= $product['max_mass']);
-        $candidates = collect([$delivery['tariff_code'] ?? null, ...array_column($method['products'] ?? [], 'mail_type')])
+        // У почтомата и отделения один код Почты (ONLINE_PARCEL), поэтому почтомат называем прямо.
+        $candidates = collect([$postamat ? 'POSTAMAT' : ($delivery['tariff_code'] ?? null), ...array_column($method['products'] ?? [], 'mail_type')])
             ->filter()->map(fn ($mailType) => $this->delivery->shipmentType($code, (string) $mailType))->filter()->values();
         $chosen = $candidates->first($fits) ?? $candidates->first();
 
@@ -166,8 +169,16 @@ class PochtaShipmentService
         $countryName = trim((string) ($address?->country ?? ''));
         $countryCode = strtoupper((string) ($delivery['destination']['country_code'] ?? $this->countryCodeByName($countryName) ?? ($international ? '' : 'RU')));
 
-        $officeAddress = $delivery['pvz']['address'] ?? null;
-        $rawIndex = trim((string) ($delivery['pvz']['code'] ?? $delivery['destination']['index'] ?? $address?->postal_code ?? ''));
+        // Индекс почтомата подходит только почтомату. Способ в заказе могли сменить: чужой индекс не подставляем.
+        // Пункт СДЭК или Яндекса, оставшийся после смены способа, Почте не подходит вовсе.
+        $pvz = in_array($delivery['provider'] ?? 'pochta', ['pochta', ''], true) ? (array) ($delivery['pvz'] ?? []) : [];
+        $locker = ($delivery['delivery_type'] ?? null) === 'postamat' ? $pvz : [];
+        $point = $postamat ? $locker : ($locker ? [] : $pvz);
+        $officeAddress = $point['address'] ?? null;
+        $rawIndex = trim((string) ($point['code'] ?? ($postamat ? '' : ($delivery['destination']['index'] ?? $address?->postal_code ?? ''))));
+        if (! $postamat && $locker && $rawIndex === (string) ($locker['code'] ?? '')) {
+            $rawIndex = '';
+        }
         // Российский индекс — шесть цифр; зарубежный может быть с буквами и пробелом («SW1A 1AA»), его не трогаем.
         $index = $international ? $rawIndex : preg_replace('/\D/', '', $rawIndex);
 
@@ -198,12 +209,12 @@ class PochtaShipmentService
                 'phone' => trim((string) ($address?->recipient_phone ?: $profile?->phone ?: $order->client?->phone)),
             ],
             'address' => [
-                'type' => $office ? 'DEMAND' : 'DEFAULT',
+                'type' => $office || $postamat ? 'DEMAND' : 'DEFAULT',
                 'country' => $countryName,
                 'country_code' => $countryCode,
                 'index' => $index,
-                'region' => trim((string) ($address?->region)),
-                'city' => trim((string) ($address?->city)),
+                'region' => trim((string) ($point['region'] ?? $address?->region)),
+                'city' => trim((string) ($point['city'] ?? $address?->city)),
                 'line' => trim((string) ($officeAddress ?? $address?->address)),
                 'street' => '', 'house' => '', 'room' => '', 'building' => '', 'corpus' => '',
                 'letter' => '', 'slash' => '', 'location' => '', 'area' => '', 'hotel' => '',
@@ -1045,7 +1056,36 @@ class PochtaShipmentService
             $shipment->refresh()->update(['post_status' => $status['status']]);
         }
 
+        // После «Отгружен»: посылку из кабинета мы могли найти уже вручённой.
+        if ($status['status'] === 'delivered') {
+            $this->markDelivered($shipment);
+        }
+
         return $shipment;
+    }
+
+    /**
+     * Посылка точно у получателя. Похожие операции («Получено в почтомате») не принимаем: по «Вручено» отслеживание
+     * завершается и закрывается заказ, а посылка ещё лежит в ячейке.
+     */
+    private function handedToRecipient(array $info): bool
+    {
+        $operation = trim((string) ($info['human-operation-name'] ?? ''));
+
+        return ($info['last-oper-type'] ?? null) === 'GIVING' || preg_match('/^(получено|вручено)$|адресат/iu', $operation) === 1;
+    }
+
+    /** Заказ — «Доставлен», только из «Отгружен»: отменённые, возвращённые и исправленные менеджером не трогаем. */
+    private function markDelivered(PochtaShipment $shipment): void
+    {
+        $order = $shipment->order()->first();
+        if ($order?->status !== OrderStatus::SHIPPED) {
+            return;
+        }
+        if (! app(OrderCreationService::class)->updateOrderStatus($order, OrderStatus::DELIVERED)) {
+            // Отслеживание уже завершено: открываем его снова, чтобы следующий запуск повторил.
+            $shipment->update(['tracking_finished_at' => null]);
+        }
     }
 
     /**
@@ -1063,7 +1103,7 @@ class PochtaShipmentService
 
         // Регистрация номера движением не считается: посылка ещё у нас.
         if (($type !== '' || $operation) && ! in_array($type, ['REGISTERING', 'UNKNOWN'], true)) {
-            $received = $type === 'GIVING' || preg_match('/^(получено|вручен)/iu', (string) $operation);
+            $received = ($type === 'GIVING' || preg_match('/^(получено|вручен)/iu', (string) $operation)) && $this->handedToRecipient($info);
             if (str_starts_with($attribute, 'GIVING_SENDER') || preg_match('/^(получено|вручен\S*) отправител/iu', (string) $operation)) {
                 return $row('returning', $operation ?? 'Вернулось отправителю', true);
             }

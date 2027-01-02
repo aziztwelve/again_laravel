@@ -349,6 +349,11 @@ class FreeShippingService
      */
     public function resolveDeliveryType(array $deliveryData, ?string $methodCode): ?string
     {
+        // Постамат Почты не должен совпасть с правилом «ПВЗ и постаматы»: правил для Почты нет, и на сайте его цена полная.
+        if (($deliveryData['provider'] ?? null) === 'pochta' && ($deliveryData['delivery_type'] ?? null) === 'postamat') {
+            return null;
+        }
+
         $type = $this->normalizeDeliveryType($deliveryData['delivery_type'] ?? null);
 
         if ($type !== null) {

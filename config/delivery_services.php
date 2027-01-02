@@ -34,6 +34,10 @@ return [
         'label' => 'Почта РФ: в отделение',
         'codes' => ['russian_post_office', 'russian_post_notification'],
     ],
+    'russian_post_postamat' => [
+        'label' => 'Почта РФ: Постамат',
+        'codes' => ['russian_post_postamat'],
+    ],
     'russian_post_courier' => [
         'label' => 'Почта РФ: Курьер',
         'codes' => ['russian_post_courier'],

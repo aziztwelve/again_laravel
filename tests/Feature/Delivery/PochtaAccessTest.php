@@ -104,6 +104,15 @@ class PochtaAccessTest extends TestCase
         $this->calculate()->assertOk()->assertJson(['success' => true]);
     }
 
+    public function test_postamats_are_closed_for_guests_too(): void
+    {
+        $this->assertNotContains('russian_post_postamat', $this->listedCodes());
+        $this->getJson('/api/public/delivery/pochta/postamats?city=Москва')->assertStatus(403);
+
+        $this->actAs('tester@example.com');
+        $this->assertContains('russian_post_postamat', $this->listedCodes());
+    }
+
     public function test_guest_cannot_place_order_with_pochta_even_if_method_name_is_sent(): void
     {
         $method = DeliveryMethod::where('code', 'russian_post_office')->firstOrFail();
