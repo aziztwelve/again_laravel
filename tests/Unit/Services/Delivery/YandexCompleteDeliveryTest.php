@@ -51,6 +51,20 @@ class YandexCompleteDeliveryTest extends TestCase
         $this->assertArrayNotHasKey('offer_id', $result, 'Короткоживущее предложение в заказ не пишем.');
     }
 
+    public function test_term_of_the_same_tariff_is_kept_with_the_price(): void
+    {
+        $interval = ['from' => '2027-01-10T07:00:00+00:00', 'to' => '2027-01-10T15:00:00+00:00'];
+        $service = $this->service('yandex_pickup');
+        $service->shouldReceive('calculateOffers')->once()->andReturn([
+            ['offer_id' => 'a', 'price' => 420.0, 'delivery_interval' => ['from' => '2027-01-05T07:00:00+00:00', 'to' => '2027-01-05T15:00:00+00:00']],
+            ['offer_id' => 'b', 'price' => 300.0, 'delivery_interval' => $interval],
+        ]);
+
+        $result = $service->completeDelivery($this->pickupPayload(), self::ITEMS);
+
+        $this->assertSame([300.0, $interval], [$result['price'], $result['delivery_interval']]);
+    }
+
     public function test_courier_uses_address_from_the_order(): void
     {
         $service = $this->service('yandex_courier');

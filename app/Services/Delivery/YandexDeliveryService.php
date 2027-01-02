@@ -162,7 +162,17 @@ class YandexDeliveryService extends DeliveryService
                 return $data;
             }
 
-            return [...$data, 'delivery_type' => $type, 'price' => min($prices)];
+            // Вместе с ценой берём и срок того же тарифа, иначе в заказе и у покупателя он пустой.
+            $price = min($prices);
+            $interval = $offers[array_search($price, $prices, true)]['delivery_interval'] ?? null;
+
+            return [
+                ...$data,
+                'delivery_type' => $type,
+                'price' => $price,
+                ...(filled($interval['from'] ?? null) && filled($interval['to'] ?? null) && empty($data['delivery_interval'])
+                    ? ['delivery_interval' => $interval] : []),
+            ];
         } catch (\Throwable $exception) {
             Log::warning('Yandex Delivery: failed to complete delivery data', ['error' => $exception->getMessage()]);
 

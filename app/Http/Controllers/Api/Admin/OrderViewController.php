@@ -129,6 +129,8 @@ class OrderViewController extends Controller
             'payments' => $this->formatPayments($order),
             // Печать товарного чека: цены до скидки и сама скидка.
             'receipt' => app(OrderReceiptAmounts::class)->forOrder($order),
+            // Срок, выбранный покупателем в чекауте («5–6 дней» или интервал Яндекса).
+            'delivery_term' => $order->deliveryTerm(),
             // Трек и статус из кабинета Почты России для блока «Доставка».
             'pochta_shipment' => \App\Models\PochtaShipment::query()->active()->where('order_id', $order->id)->first()?->append('post_status_label')
                 ->only(['barcode', 'state', 'post_status', 'post_status_label', 'post_operation', 'post_operation_at', 'batch_name']),

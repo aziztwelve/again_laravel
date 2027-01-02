@@ -202,6 +202,7 @@ class PublicOrderController extends Controller
                 'email' => $order->client?->email ?? $order->email,
             ],
             'items' => $items,
+            'delivery_term' => $order->deliveryTerm(),
             'tracking_number' => $order->customerTrackingNumber(),
             'delivery_tracking' => $order->yandexOrder ? [
                 'status' => $order->yandexOrder->internal_status,

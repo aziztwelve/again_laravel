@@ -5,6 +5,7 @@ namespace App\Models;
 use App\Enums\OrderStatus;
 use App\Enums\PaymentStatus;
 use App\Models\GiftCard\GiftCard;
+use App\Services\Notifications\OrderMessageText;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -178,6 +179,40 @@ class Order extends Model
         $code = filled($postNumber) ? (string) $this->deliveryMethod?->code : '';
 
         return str_starts_with($code, 'russian_post') || str_starts_with($code, 'international') ? trim((string) $postNumber) : null;
+    }
+
+    /**
+     * Срок доставки, который покупатель выбрал при оформлении: у СДЭК и Почты дни («5–6 дней»), у Яндекса
+     * интервал выбранного тарифа. Один источник для админки, личного кабинета и страницы заказа.
+     * orders.delivery_date сюда не годится: это ближайший рабочий день, который сервер ставит каждому заказу.
+     *
+     * @return array{days: ?string, interval: ?array{from: string, to: string}}
+     */
+    public function deliveryTerm(): array
+    {
+        $data = is_array($this->delivery_data) ? $this->delivery_data : [];
+        $provider = (string) ($data['provider'] ?? '');
+        $code = (string) $this->deliveryMethod?->code;
+        $carrier = match (true) {
+            str_starts_with($code, 'cdek') => 'cdek',
+            str_starts_with($code, 'yandex') => 'yandex',
+            str_starts_with($code, 'russian_post'), str_starts_with($code, 'international') => 'pochta',
+            default => $provider,
+        };
+        // Менеджер сменил службу: в данных доставки остаётся срок прежней, показывать его нельзя.
+        if ($provider === '' || $carrier !== $provider) {
+            return ['days' => null, 'interval' => null];
+        }
+
+        $from = data_get($data, 'delivery_interval.from');
+        $to = data_get($data, 'delivery_interval.to');
+
+        return [
+            'days' => $provider === 'yandex' ? null : OrderMessageText::period($data['period'] ?? null),
+            'interval' => $provider === 'yandex' && is_string($from) && $from !== '' && is_string($to) && $to !== ''
+                ? ['from' => $from, 'to' => $to]
+                : null,
+        ];
     }
 
     public function deliveryTarget()
