@@ -446,7 +446,7 @@ class PochtaDeliveryService extends DeliveryService
             return $this->officesByAddress($city, $limit);
         }
 
-        $key = sprintf('pochta:%s:v2:%.3f:%.3f:%d', $postamats ? 'city-postamats' : 'offices', $latitude, $longitude, $limit);
+        $key = sprintf('pochta:%s:v3:%.3f:%.3f:%d', $postamats ? 'city-postamats' : 'offices', $latitude, $longitude, $limit);
         if (($cached = Cache::get($key)) !== null) {
             return $cached;
         }
@@ -891,7 +891,9 @@ class PochtaDeliveryService extends DeliveryService
         foreach ($schedule as $day) {
             $id = (int) ($day['weekday-id'] ?? 0);
             if (isset(self::WEEKDAYS[$id]) && filled($day['begin-worktime'] ?? null) && filled($day['end-worktime'] ?? null)) {
-                $days[$id] = substr($day['begin-worktime'], 0, 5).'–'.substr($day['end-worktime'], 0, 5);
+                $time = substr($day['begin-worktime'], 0, 5).'–'.substr($day['end-worktime'], 0, 5);
+                // Так Почта отмечает круглосуточные постаматы.
+                $days[$id] = $time === '00:00–00:00' ? 'круглосуточно' : $time;
             }
         }
         ksort($days);

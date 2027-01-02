@@ -223,13 +223,15 @@ class PochtaDeliveryTest extends TestCase
 
     public function test_city_postamats_are_listed_with_the_town_when_it_differs(): void
     {
+        $allDay = array_map(fn ($day) => ['weekday-id' => $day, 'begin-worktime' => '00:00:00.000', 'end-worktime' => '00:00:00.000'], range(1, 7));
         $point = fn (string $code, string $type, string $city) => ['postal-code' => $code, 'type-code' => $type, 'address-source' => 'Ленина ул, 1', 'settlement' => $city,
             'region' => 'Московская обл', 'latitude' => 55.75, 'longitude' => 37.62, 'distance' => 900.0, 'is-closed' => false, 'working-hours' => []];
-        Http::fake(['*/postoffice/1.0/nearby*' => Http::response([$point('990514', 'ПОЧТОМАТ', 'Москва'), $point('109012', 'ГОПС', 'Москва'), $point('990600', 'ПОЧТОМАТ', 'Люберцы'),
+        Http::fake(['*/postoffice/1.0/nearby*' => Http::response([['working-hours' => $allDay] + $point('990514', 'ПОЧТОМАТ', 'Москва'), $point('109012', 'ГОПС', 'Москва'), $point('990600', 'ПОЧТОМАТ', 'Люберцы'),
             ['address-source' => ''] + $point('990700', 'ПОЧТОМАТ', ''), ['is-temporary-closed' => true] + $point('990800', 'ПОЧТОМАТ', 'Москва')])]);
 
         $points = $this->getJson('/api/public/delivery/pochta/postamats?city='.urlencode('Москва, Россия').'&latitude=55.7558&longitude=37.6173')->assertOk()->json('postamats');
 
+        $this->assertSame(['Пн–Вс круглосуточно', ''], array_column($points, 'hours'));
         $this->assertSame([['990514', 'Ленина ул, 1', 'Москва'], ['990600', 'Люберцы, Ленина ул, 1', 'Люберцы']], array_map(fn ($p) => [$p['code'], $p['address'], $p['city']], $points));
         // Списки отделений и постаматов одной точки не смешиваются в кэше.
         $this->assertSame(['109012'], array_column(app(PochtaDeliveryService::class)->offices('Москва', 55.7558, 37.6173), 'code'));
