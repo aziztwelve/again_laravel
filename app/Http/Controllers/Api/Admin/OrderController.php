@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Admin;
 use App\Helpers\PaginationHelper;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\OrderHistoryResource;
+use App\Http\Requests\Order\AddManualDiscountRequest;
 use App\Http\Requests\Order\AddOrderItemsRequest;
 use App\Http\Requests\Order\CancelOrderRequest;
 use App\Http\Requests\Order\CreateOrderRequest;
@@ -21,6 +22,7 @@ use App\Services\Order\OrderDeletionService;
 use App\Services\Order\OrderFilterService;
 use App\Services\Order\OrderHistoryService;
 use App\Services\Order\OrderItemService;
+use App\Services\Order\OrderManualDiscountService;
 use App\Services\Order\OrderReceiptAmounts;
 use App\Services\Order\OrderUpdateService;
 use App\Services\Order\OrderValidationService;
@@ -311,6 +313,12 @@ class OrderController extends Controller
             // 7.5. Применяем акции (накопительные/стекируемые подарки)
             if (! empty($promotions)) {
                 $this->orderCreationService->applyPromotionsToOrder($order, $promotions, $order->client_id);
+            }
+
+            // 7.55. Разовые ручные скидки менеджера: поверх всех остальных, до порога бесплатной доставки,
+            // уведомления и выгрузки в МойСклад, чтобы везде ушла уже итоговая сумма.
+            if (! empty($validated['manual_discounts']) && $authUser instanceof User) {
+                app(OrderManualDiscountService::class)->add($order->refresh(), $validated['manual_discounts'], $authUser->id);
             }
 
             // 7.6. Бесплатная доставка по правилам — после промокода и акций,
@@ -1295,12 +1303,19 @@ class OrderController extends Controller
                 'quantity'           => $item->quantity,
                 'price'              => $item->price,
                 'discount'           => $item->discount,
+                'manual_discount'    => $item->manual_discount,
                 'is_gift'            => $item->is_gift,
                 'promotion_id'       => $item->promotion_id,
                 'legacy_name'        => $item->legacy_name,
                 'legacy_sku'         => $item->legacy_sku,
                 'purchase_price'     => $item->purchase_price,
             ]);
+        }
+
+        // Разовая ручная скидка действует только в своём заказе: в копии возвращаем цены и итог без неё.
+        if ($order->items->contains(fn ($item) => (float) $item->manual_discount > 0)) {
+            app(OrderManualDiscountService::class)->strip($newOrder);
+            $newOrder->updateTotalAmount();
         }
 
         // Копируем адрес доставки
@@ -1464,6 +1479,52 @@ class OrderController extends Controller
             ]);
             return response()->json(['success' => false, 'message' => 'Ошибка при снятии скидки'], 500);
         }
+    }
+
+    /** Добавить разовую ручную скидку: название, значение, % или ₽. Действует только в этом заказе. */
+    public function addManualDiscount(AddManualDiscountRequest $request, Order $order): JsonResponse
+    {
+        return $this->changeManualDiscounts($request, $order, [
+            'add_manual_discounts' => [$request->validated()],
+            'manual_discount_user_id' => $request->user()?->id,
+        ], 'Скидка добавлена');
+    }
+
+    /** Снять разовую ручную скидку этого заказа. */
+    public function removeManualDiscount(Request $request, Order $order, int $discount): JsonResponse
+    {
+        if (! $order->manualDiscounts()->whereKey($discount)->exists()) {
+            return $this->errorResponse('Такой скидки в заказе нет', 404);
+        }
+
+        return $this->changeManualDiscounts($request, $order, ['remove_manual_discount_id' => $discount], 'Скидка снята');
+    }
+
+    /** Через общий путь правки заказа: доставка, история, расчёты и МойСклад пересчитываются как обычно. */
+    private function changeManualDiscounts(Request $request, Order $order, array $change, string $message): JsonResponse
+    {
+        if (! $this->orderAuthorizationService->canUpdate($request->user())) {
+            return $this->errorResponse('Доступ запрещён', 403);
+        }
+
+        DB::beginTransaction();
+
+        $order = Order::query()->lockForUpdate()->findOrFail($order->id);
+        if ($this->orderUpdateService->isCompositionLocked($order)) {
+            DB::rollBack();
+
+            return $this->errorResponse(OrderUpdateService::COMPOSITION_LOCKED_MESSAGE, 422);
+        }
+        // update() ловит ошибки сам и возвращает false: частичный пересчёт откатываем.
+        if (! $this->orderUpdateService->update($order, $change)) {
+            DB::rollBack();
+
+            return $this->errorResponse('Не удалось изменить скидку заказа', 500);
+        }
+
+        DB::commit();
+
+        return $this->successResponse($message, ['total_amount' => (float) $order->fresh()->total_amount]);
     }
 
     /**

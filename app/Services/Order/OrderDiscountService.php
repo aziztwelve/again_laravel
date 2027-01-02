@@ -39,6 +39,8 @@ use Illuminate\Support\Facades\Log;
  *     Times_used и usages промокода здесь НЕ трогаются — это делается
  *     только при первичной привязке промокода ({@see OrderUpdateService}).
  *
+ *  5. Разовые ручные скидки заказа ({@see OrderManualDiscountService}) — последним слоем, после промокода.
+ *
  * Pivot.applied_amount пересчитывается на каждом recalculate и хранит
  * суммарную экономию по этой ручной скидке в этом заказе (для UI/истории).
  */
@@ -48,6 +50,7 @@ class OrderDiscountService
         protected OrderUpdateService $orderUpdateService,
         protected OrderValidationService $orderValidationService,
         protected TieredDiscountService $tieredDiscountService,
+        protected OrderManualDiscountService $oneOffDiscountService,
     ) {}
 
     /**
@@ -128,7 +131,7 @@ class OrderDiscountService
             // в заказ по полной цене (старый заказ, ручная цена менеджера), а скидка товара в каталоге с тех пор
             // могла измениться. Скидка строки включает и ручные скидки с промокодом, поэтому автоскидка
             // ограничена ею сверху. Строка без скидки оставляет её в списке как «не применена».
-            $lineAutoPerUnit = min($autoPerUnit, max(0.0, (float) ($item->discount ?? 0)));
+            $lineAutoPerUnit = min($autoPerUnit, max(0.0, (float) ($item->discount ?? 0) - (float) $item->manual_discount));
 
             $perDiscount[$discountId]['applied_amount'] += $lineAutoPerUnit * (int) $item->quantity;
         }
@@ -158,8 +161,8 @@ class OrderDiscountService
 
         return $items->groupBy('tier_promotion_id')->map(function ($group, $promotionId) use ($order, $names, $customerType) {
             $amount = $group->sum(function (OrderItem $item) use ($order, $customerType) {
-                $discountUnit = (float) ($item->discount ?? 0);
-                $original = (float) $item->price + $discountUnit;
+                $original = (float) $item->price + (float) ($item->discount ?? 0);
+                $discountUnit = max(0.0, (float) ($item->discount ?? 0) - (float) $item->manual_discount);
                 $autoUnit = min($discountUnit, $this->autoDiscountPerUnit($item, $customerType));
 
                 return min($discountUnit - $autoUnit, $this->tieredDiscountService->snapshotUnitDiscount($order, $item, $original - $autoUnit))
@@ -309,6 +312,9 @@ class OrderDiscountService
     public function recalculate(Order $order): void
     {
         DB::transaction(function () use ($order) {
+            // Разовые скидки снимаем до пересчёта и кладём обратно последними.
+            $this->oneOffDiscountService->strip($order);
+
             // 1. Сброс позиций до оригинальной цены.
             //    "Оригинал" берём как item.price + item.discount — это устойчиво
             //    к ручным правкам цены через UI и совпадает с конвенцией
@@ -358,6 +364,7 @@ class OrderDiscountService
                 $this->applyPromoInline($order->fresh());
                 $order->refresh();
             }
+            $this->oneOffDiscountService->apply($order);
             $order->updateTotalAmount();
         });
     }

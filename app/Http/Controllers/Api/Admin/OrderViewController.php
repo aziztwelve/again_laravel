@@ -55,6 +55,7 @@ class OrderViewController extends Controller
             'promoCode',
             'appliedDiscount',
             'appliedDiscounts',
+            'manualDiscounts',
             'promotion',
             'giftCard',
             'address',
@@ -76,6 +77,9 @@ class OrderViewController extends Controller
 
         // Payload событий СДЭК не используется на фронте и может быть большим.
         $order->cdekOrder?->statusEvents?->makeHidden('payload');
+
+        // Доля разовой скидки нужна правке позиций: там показывается цена до неё.
+        $order->items->each->makeVisible('manual_discount');
 
         $summary = $this->orderCreationService->getOrderSummary($order);
 

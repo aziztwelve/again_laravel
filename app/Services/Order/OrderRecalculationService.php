@@ -21,6 +21,7 @@ class OrderRecalculationService
         protected OrderDiscountService $discountService,
         protected OrderHistoryService $historyService,
         protected OrderPaymentBalance $paymentBalance,
+        protected OrderManualDiscountService $oneOffDiscountService,
     ) {}
 
     /**
@@ -29,6 +30,8 @@ class OrderRecalculationService
     public function afterItemsEdit(Order $order, array $newItemIds = []): void
     {
         $order->refresh();
+        // Разовые скидки снимаем с прежних строк и в конце раскладываем заново по новому составу.
+        $this->oneOffDiscountService->strip($order);
 
         $this->discountService->applyAttachedDiscountsToItems($order, $newItemIds);
 
@@ -49,6 +52,7 @@ class OrderRecalculationService
             $order->save();
         }
 
+        $this->oneOffDiscountService->apply($order);
         $order->updateTotalAmount();
     }
 

@@ -17,6 +17,7 @@ class OrderItem extends Model
         'quantity',
         'price',
         'discount',
+        'manual_discount',
         'color_id',
         'is_gift',
         'promotion_id',
@@ -28,9 +29,13 @@ class OrderItem extends Model
         'marking_codes',
     ];
 
+    /** Доля разовой ручной скидки — служебное поле: его видит только карточка заказа в админке. */
+    protected $hidden = ['manual_discount'];
+
     protected $casts = [
         'price' => 'decimal:2',
         'discount' => 'decimal:2',
+        'manual_discount' => 'decimal:2',
         'is_gift' => 'boolean',
         'tier_discount_percent' => 'float',
         'purchase_price' => 'decimal:2',

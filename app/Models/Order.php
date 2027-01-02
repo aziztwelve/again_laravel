@@ -410,6 +410,12 @@ class Order extends Model
             ->orderBy('order_applied_discounts.position');
     }
 
+    /** Разовые ручные скидки: заданы менеджером прямо в этом заказе (см. OrderManualDiscountService). */
+    public function manualDiscounts(): \Illuminate\Database\Eloquent\Relations\HasMany
+    {
+        return $this->hasMany(OrderManualDiscount::class)->orderBy('position')->orderBy('id');
+    }
+
     public function promotion()
     {
         return $this->belongsTo(Promotion::class);

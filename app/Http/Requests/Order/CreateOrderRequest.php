@@ -526,6 +526,10 @@ class CreateOrderRequest extends FormRequest
             // покупателю, поэтому менеджер может указать метку вручную. Приоритет — над кукой.
             'utm_link_id' => 'nullable|integer|exists:utm_links,id',
 
+            // Разовые ручные скидки заказа: только из админки, покупатель назначить себе скидку не может.
+            'manual_discounts' => [Rule::prohibitedIf(! ($this->user() instanceof User)), 'nullable', 'array', 'max:10'],
+            ...AddManualDiscountRequest::discountRules('manual_discounts.*.'),
+
             // Промокод
             'promo_code' => 'nullable|string|max:50',
 
@@ -648,6 +652,7 @@ class CreateOrderRequest extends FormRequest
     public function messages(): array
     {
         return [
+            ...AddManualDiscountRequest::discountMessages('manual_discounts.*.'),
             'user.email.required' => 'Укажите email — на него отправим чек и ссылку на заказ',
             'delivery_address.required' => 'Адрес доставки обязателен',
             'delivery_address.country.required' => 'Страна обязательна',

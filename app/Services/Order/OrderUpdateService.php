@@ -240,6 +240,14 @@ class OrderUpdateService
                 $this->applyPromoCodeChange($order, $data['promo_code'] ?: null);
             }
 
+            // Разовые ручные скидки: добавить или снять (OrderController::addManualDiscount / removeManualDiscount).
+            if (! empty($data['add_manual_discounts'])) {
+                app(OrderManualDiscountService::class)->add($order->refresh(), $data['add_manual_discounts'], $data['manual_discount_user_id'] ?? null);
+            }
+            if (! empty($data['remove_manual_discount_id'])) {
+                app(OrderManualDiscountService::class)->remove($order->refresh(), (int) $data['remove_manual_discount_id']);
+            }
+
             $reopening = $order->status === OrderStatus::CANCELLED
                 && ($filteredData['status'] ?? null) === OrderStatus::NEW->value;
             if ($reopening) {
@@ -572,6 +580,7 @@ class OrderUpdateService
             $variantId = $item['product_variant_id'] ?? $item['variant_id'] ?? null;
             $price = $item['price'];
             $discount = 0.0;
+            $manualShare = 0.0;
 
             $existing = $this->matchPreviousItem($previous, $item, $variantId, $consumed);
             $wantGift = array_key_exists('is_gift', $item) ? (bool) $item['is_gift'] : null;
@@ -602,9 +611,17 @@ class OrderUpdateService
                     $this->adjustShopGiftStock($existing->product_id, $existing->product_variant_id, -(int) $existing->quantity);
                     [$price, $discount, $catalogPriced] = $this->autoDiscountForNewItem($order, (int) $existing->product_id, $variantId, $price);
                     $this->logShopGift($order, $existing->product_id, $variantId, (int) $existing->quantity, '', 'Подарок от магазина снят, позиция платная');
-                } elseif (abs((float) $existing->price - (float) $price) < 0.01) {
-                    // Прежняя позиция: скидку не теряем, пока цена не менялась.
-                    $discount = (float) $existing->discount;
+                } else {
+                    // В правке позиций карточка показывает цену до разовой ручной скидки и присылает её с пометкой.
+                    $currentPrice = (float) $existing->price
+                        + (! empty($item['price_before_manual_discount']) ? (float) $existing->manual_discount : 0.0);
+                    if (abs($currentPrice - (float) $price) < 0.01) {
+                        // Прежняя позиция: скидку не теряем, пока цена не менялась.
+                        $price = (float) $existing->price;
+                        $discount = (float) $existing->discount;
+                        $manualShare = (float) $existing->manual_discount;
+                    }
+                    // Иначе цену задал менеджер: разовая скидка заказа ляжет на неё заново (afterItemsEdit).
                 }
 
                 $existing->update([
@@ -614,6 +631,7 @@ class OrderUpdateService
                     'quantity' => $quantity,
                     'price' => $price,
                     'discount' => $isGift ? 0 : $discount,
+                    'manual_discount' => $isGift ? 0 : $manualShare,
                     'is_gift' => $isGift,
                     'promotion_id' => $promotionId,
                 ]);

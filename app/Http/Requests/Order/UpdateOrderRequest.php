@@ -82,6 +82,8 @@ class UpdateOrderRequest extends FormRequest
             'items.*.color_id' => 'nullable|integer|exists:colors,id',
             'items.*.quantity' => 'required|integer|min:1',
             'items.*.price' => 'required|numeric|min:0',
+            // Цена указана до разовой ручной скидки заказа (так её показывает правка позиций).
+            'items.*.price_before_manual_discount' => 'nullable|boolean',
 
             // Статусы
             'status' => 'nullable|string|in:'.implode(',', \App\Enums\OrderStatus::values()),

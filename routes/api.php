@@ -1083,6 +1083,8 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::post('/{order}/duplicate', [OrderController::class, 'duplicate'])->name('duplicate');
         Route::post('/{order}/apply-discount', [OrderController::class, 'applyDiscount'])->name('apply-discount');
         Route::delete('/{order}/discount', [OrderController::class, 'removeDiscount'])->name('remove-discount');
+        Route::post('/{order}/manual-discounts', [OrderController::class, 'addManualDiscount'])->name('manual-discounts.store');
+        Route::delete('/{order}/manual-discounts/{discount}', [OrderController::class, 'removeManualDiscount'])->whereNumber('discount')->name('manual-discounts.destroy');
 
         // DeliveryMethodController
         Route::get('/delivery-methods', [DeliveryMethodController::class, 'index']);
