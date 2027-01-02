@@ -51,7 +51,7 @@ class GiftCardService
                 // (там есть email/phone, заполненные на чекауте).
                 'sender_name' => $giftCardData['sender_name'] ?? null,
                 'sender_email' => $giftCardData['sender_email']
-                    ?? $order->client?->email
+                    ?? $order->client?->notificationEmail()
                     ?? $order->email,
                 'sender_phone' => $giftCardData['sender_phone']
                     ?? $order->client?->profile?->phone
@@ -319,7 +319,7 @@ class GiftCardService
                     ?? $order->address?->recipient_first_name
                     ?? $giftCardData['sender_name']
                     ?? null,
-                'email' => $order->client?->email ?? $order->email,
+                'email' => $order->client?->notificationEmail() ?? $order->email,
                 'phone' => $order->client?->profile?->phone
                     ?? $order->phone
                     ?? $order->address?->recipient_phone,

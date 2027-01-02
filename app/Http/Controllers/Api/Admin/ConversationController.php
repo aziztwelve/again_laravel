@@ -7,11 +7,13 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\Client\ClientResource;
 use App\Http\Resources\Conversation\ConversationResource;
 use App\Models\Client;
+use App\Models\ClientContact;
 use App\Models\Conversation;
 use App\Models\Message;
 use App\Models\Order;
 use App\Models\User;
 use App\Models\UserProfile;
+use App\Services\Client\ClientContactService;
 use App\Services\File\FileStorageService;
 use App\Services\Messaging\ConversationService;
 use Illuminate\Http\Request;
@@ -80,7 +82,8 @@ class ConversationController extends Controller
                                 ->orWhere('last_name', 'like', "%{$search}%")
                                 ->orWhere('phone', 'like', "%{$search}%")
                                 ->orWhereRaw("CONCAT(first_name, ' ', last_name) LIKE ?", ["%{$search}%"]);
-                        });
+                        })
+                        ->orWhereHas('contacts', fn ($contactQuery) => $contactQuery->where('value', 'like', "%{$search}%"));
                 });
 
                 // Имя и телефон собеседника из мессенджера (если клиент не привязан)
@@ -120,7 +123,7 @@ class ConversationController extends Controller
      */
     public function byClient(Client $client)
     {
-        $client->loadMissing('profile');
+        $client->loadMissing(['profile', 'contacts']);
 
         // 1) Прямая привязка
         $direct = Conversation::query()
@@ -128,44 +131,42 @@ class ConversationController extends Controller
             ->get(['id']);
 
         // 2) Подбор анонимных диалогов по контактам клиента.
-        $email = $client->email ? mb_strtolower(trim($client->email)) : null;
-        $phoneDigits = $client->profile?->phone
-            ? preg_replace('/\D+/', '', $client->profile->phone)
-            : null;
-        if ($phoneDigits === '') {
-            $phoneDigits = null;
-        }
+        $emails = $client->contacts->where('type', ClientContact::EMAIL)->pluck('normalized')
+            ->push(ClientContact::normalize(ClientContact::EMAIL, $client->email))
+            ->filter()->unique()->values()->all();
+        // Сравниваем по «хвосту» цифр — 10 последних разрядов российского номера.
+        $phoneTails = $client->contacts->where('type', ClientContact::PHONE)->pluck('normalized')
+            ->push(ClientContact::normalize(ClientContact::PHONE, $client->profile?->phone))
+            ->map(fn ($digits) => substr($digits, -10))
+            ->filter()->unique()->values()->all();
 
         $matched = collect();
-        if ($email || $phoneDigits) {
+        $externalIds = $this->profileExternalIds($client);
+        if ($emails || $phoneTails || $externalIds) {
             $matched = Conversation::query()
                 ->whereNull('client_id')
-                ->where(function ($q) use ($email, $phoneDigits, $client) {
-                    if ($email) {
-                        $q->orWhere(function ($qq) use ($email) {
+                ->where(function ($q) use ($emails, $phoneTails, $externalIds) {
+                    if ($emails) {
+                        $q->orWhere(function ($qq) use ($emails) {
                             $qq->where('source', 'email')
-                                ->whereRaw('LOWER(external_id) = ?', [$email]);
+                                ->whereIn(DB::raw('LOWER(external_id)'), $emails);
                         });
                     }
 
-                    foreach ($this->profileExternalIds($client) as $source => $externalIds) {
-                        $q->orWhere(function ($qq) use ($source, $externalIds) {
+                    foreach ($externalIds as $source => $ids) {
+                        $q->orWhere(function ($qq) use ($source, $ids) {
                             $qq->where('source', $source)
-                                ->whereIn('external_id', $externalIds);
+                                ->whereIn('external_id', $ids);
                         });
                     }
 
-                    if ($phoneDigits) {
-                        // Для WhatsApp external_id обычно содержит номер
-                        // ('79991234567@c.us'). Telegram/VK/MAX матчим по *_user_id выше.
-                        // Сравниваем по «хвосту» цифр — 10 последних разрядов российского номера.
-                        $tail = substr($phoneDigits, -10);
-                        if (strlen($tail) >= 7) {
-                            $q->orWhere(function ($qq) use ($tail) {
-                                $qq->where('source', 'whatsapp')
-                                    ->where('external_id', 'like', "%{$tail}%");
-                            });
-                        }
+                    // Для WhatsApp external_id обычно содержит номер
+                    // ('79991234567@c.us'). Telegram/VK/MAX матчим по *_user_id выше.
+                    foreach ($phoneTails as $tail) {
+                        $q->orWhere(function ($qq) use ($tail) {
+                            $qq->where('source', 'whatsapp')
+                                ->where('external_id', 'like', "%{$tail}%");
+                        });
                     }
                 })
                 ->get(['id']);
@@ -282,22 +283,18 @@ class ConversationController extends Controller
         ]);
     }
 
+    /** Основные и дополнительные id мессенджеров: ['telegram' => [...], …]. */
     private function profileExternalIds(Client $client): array
     {
-        $profile = $client->profile;
+        $ids = [];
+        foreach (ClientContact::MESSENGER_COLUMNS as $source => $column) {
+            $ids[$source] = $client->contacts->where('type', $source)->pluck('value')
+                ->push($client->profile?->{$column})
+                ->when($source === ClientContact::TELEGRAM, fn ($list) => $list->push($client->profile?->telegram_chat_id))
+                ->filter()->map(fn ($id) => (string) $id)->unique()->values()->all();
+        }
 
-        return array_filter([
-            'telegram' => array_values(array_filter([
-                isset($profile?->telegram_chat_id) ? (string) $profile->telegram_chat_id : null,
-                isset($profile?->telegram_user_id) ? (string) $profile->telegram_user_id : null,
-            ])),
-            'vk' => array_values(array_filter([
-                isset($profile?->vk_user_id) ? (string) $profile->vk_user_id : null,
-            ])),
-            'max' => array_values(array_filter([
-                isset($profile?->max_user_id) ? (string) $profile->max_user_id : null,
-            ])),
-        ]);
+        return array_filter($ids);
     }
 
     // Получение конкретного чата + сообщений и связей
@@ -332,7 +329,8 @@ class ConversationController extends Controller
     }
 
     /**
-     * Привязывает сохранённого клиента к анонимному диалогу.
+     * Привязывает сохранённого клиента к анонимному диалогу и запоминает контакт,
+     * с которого он написал (телефон, email или id мессенджера).
      */
     public function attachClient(Request $request, Conversation $conversation)
     {
@@ -346,7 +344,7 @@ class ConversationController extends Controller
             'client_id' => 'required|integer|exists:clients,id',
         ]);
 
-        $conversation->update(['client_id' => $validated['client_id']]);
+        $note = app(ClientContactService::class)->linkConversation($conversation, (int) $validated['client_id']);
 
         $conversation->load([
             'client.profile',
@@ -357,6 +355,7 @@ class ConversationController extends Controller
 
         return response()->json([
             'message' => 'Клиент привязан к диалогу.',
+            'note' => $note,
             'client' => new ClientResource($conversation->client),
         ]);
     }
@@ -388,9 +387,10 @@ class ConversationController extends Controller
 
         $emailExists = Client::query()
             ->whereNull('deleted_at')
-            ->whereRaw('LOWER(email) = ?', [$email])
+            ->where(fn ($q) => $q->whereRaw('LOWER(email) = ?', [$email])
+                ->orWhereHas('contacts', fn ($c) => $c->where('type', ClientContact::EMAIL)->where('normalized', $email)))
             ->exists();
-        $phoneExists = $phoneTail !== '' && UserProfile::query()
+        $phoneExists = app(ClientContactService::class)->clientIdsByPhone($phone) !== [] || $phoneTail !== '' && UserProfile::query()
             ->whereRaw("RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), '+', ''), ' ', ''), '(', ''), ')', ''), '-', ''), '.', ''), 10) = ?", [$phoneTail])
             ->exists();
 
@@ -421,7 +421,7 @@ class ConversationController extends Controller
                 'phone' => $phone,
             ]);
 
-            $lockedConversation->update(['client_id' => $client->id]);
+            app(ClientContactService::class)->linkConversation($lockedConversation, $client->id);
 
             return $client->load(['profile', 'lastOrder', 'segments', 'tags']);
         });

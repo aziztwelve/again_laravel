@@ -5,6 +5,7 @@ namespace App\Services\Max;
 use App\Models\Client;
 use App\Models\Conversation;
 use App\Models\MaxSettings;
+use App\Services\Client\ClientContactService;
 use App\Services\File\FileStorageService;
 use App\Services\Messaging\ChatBindingService;
 use App\Services\Messaging\ConversationService;
@@ -682,9 +683,7 @@ class MaxService
     protected function findClient(int $maxUserId): ?Client
     {
         try {
-            return Client::whereHas('profile', function ($query) use ($maxUserId) {
-                $query->where('max_user_id', $maxUserId);
-            })->first();
+            return app(ClientContactService::class)->findByMessenger('max', (string) $maxUserId);
         } catch (\Exception $e) {
             Log::error('MaxService: Failed to find client', [
                 'max_user_id' => $maxUserId,

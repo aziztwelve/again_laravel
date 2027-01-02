@@ -8,6 +8,7 @@ use App\Notifications\ResetPasswordNotification;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Notifications\Notifiable;
@@ -83,6 +84,20 @@ class Client extends Authenticatable
         return $this->hasOne(UserProfile::class);
     }
 
+
+    /** Дополнительные телефоны, email и id мессенджеров. */
+    public function contacts(): HasMany
+    {
+        return $this->hasMany(ClientContact::class);
+    }
+
+    /** Адрес для писем клиенту: выбранный основным или email, с которым он входит на сайт. */
+    public function notificationEmail(): ?string
+    {
+        return $this->contacts
+            ->first(fn (ClientContact $contact) => $contact->type === ClientContact::EMAIL && $contact->is_primary)
+            ?->value ?? $this->email;
+    }
 
     public function routeNotificationForTelegram()
     {

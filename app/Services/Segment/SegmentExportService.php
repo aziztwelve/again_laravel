@@ -15,7 +15,7 @@ class SegmentExportService
     private function clients(Segment $segment)
     {
         $paid = fn ($q) => $q->where('status', OrderStatus::DELIVERED)->where('payment_status', PaymentStatus::PAID);
-        return $segment->clients()->with(['profile','tags'])
+        return $segment->clients()->with(['profile','tags','contacts'])
             ->withCount(['orders as export_orders_count'=>$paid])
             ->withSum(['orders as export_total_amount'=>$paid], 'total_amount')
             ->withAvg(['orders as export_average_check'=>$paid], 'total_amount')
@@ -30,7 +30,7 @@ class SegmentExportService
             $manual=(bool)$client->pivot->is_manual;
             if ($dto->origin!=='all' && $manual!==($dto->origin==='manual')) $reason='origin';
             if (!$reason && $dto->channel==='email') {
-                $contact=mb_strtolower(trim($client->email ?? ''));
+                $contact=mb_strtolower(trim($client->notificationEmail() ?? ''));
                 if (!filter_var($contact,FILTER_VALIDATE_EMAIL)) $reason='invalid_contact';
                 elseif ($dto->consentOnly && !$client->subscribed_to_newsletter) $reason='no_subscription';
             }
@@ -41,7 +41,7 @@ class SegmentExportService
             if ($reason) { $skipped[$reason]++; continue; }
             $data=[
                 'id'=>$client->id,'full_name'=>$client->profile?->full_name ?? '',
-                'email'=>$dto->channel==='email'?$contact:($client->email ?? ''),
+                'email'=>$dto->channel==='email'?$contact:($client->notificationEmail() ?? ''),
                 'phone'=>$client->profile?->phone ?? '',
                 'birthday'=>$client->profile?->birthday ? \Carbon\Carbon::parse($client->profile->birthday)->toDateString() : '',
                 'address'=>$client->profile?->address ?? '', 'registered_at'=>$client->created_at?->toDateString(),

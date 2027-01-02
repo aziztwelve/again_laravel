@@ -6,6 +6,7 @@ use App\Models\Client;
 use App\Models\Conversation;
 use App\Models\Message;
 use App\Models\MailSetting;
+use App\Services\Client\ClientContactService;
 use App\Services\Messaging\ConversationService;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\DB;
@@ -108,7 +109,7 @@ class EmailService
     protected function findClient(string $email): ?Client
     {
         try {
-            $client = Client::where('email', $email)->first();
+            $client = app(ClientContactService::class)->findByEmail($email);
 
             if ($client) {
                 return $client;

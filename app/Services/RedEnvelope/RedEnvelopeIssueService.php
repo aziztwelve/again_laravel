@@ -137,7 +137,7 @@ class RedEnvelopeIssueService
             ->get()
             ->filter(fn (RedEnvelopeGift $gift) => $this->isDrawable($gift));
 
-        $email = trim((string) ($order->email ?: $order->client?->email));
+        $email = trim((string) ($order->email ?: $order->client?->notificationEmail()));
 
         if ($gifts->isEmpty()) {
             Log::warning('Красный конверт: подарки исчерпаны, заказ участвует без подарка', [

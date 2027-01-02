@@ -45,7 +45,10 @@ class ClientController extends Controller
                                 ["%{$digits}%"]
                             );
                         }
-                    })->orWhere('email', 'like', "%{$search}%");
+                    })->orWhere('email', 'like', "%{$search}%")
+                        // Дополнительные телефоны и email, привязанные из чатов.
+                        ->orWhereHas('contacts', fn ($q) => $q->where('value', 'like', "%{$search}%")
+                            ->when($digits !== '', fn ($q) => $q->orWhere('normalized', 'like', "%{$digits}%")));
                 });
             })
             ->when($request->level, function ($query, $level) {

@@ -22,7 +22,7 @@ class CustomerChannelResolver
         $profile = $client?->profile;
 
         $contacts = [
-            CommunicationChannel::EMAIL->value => $client?->email ?: $fallbackEmail,
+            CommunicationChannel::EMAIL->value => $client?->notificationEmail() ?: $fallbackEmail,
             CommunicationChannel::TELEGRAM->value => $profile?->telegram_chat_id ?: $profile?->telegram_user_id,
             CommunicationChannel::MAX->value => $profile?->max_user_id,
             CommunicationChannel::VK->value => $profile?->vk_user_id,

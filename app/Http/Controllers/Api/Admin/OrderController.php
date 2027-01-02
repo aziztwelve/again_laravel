@@ -1022,7 +1022,7 @@ class OrderController extends Controller
 
     /**
      * Отправить клиенту шаблонное письмо с инфой о заказе.
-     * Получатель: order->client->email. Отправитель: from_address из MailSetting.
+     * Получатель: основной email клиента. Отправитель: from_address из MailSetting.
      */
     public function sendEmail(Request $request, Order $order): JsonResponse
     {
@@ -1044,7 +1044,7 @@ class OrderController extends Controller
             'promotion',
         ]);
 
-        $email = $order->client?->email;
+        $email = $order->client?->notificationEmail();
         if (! $email) {
             return $this->errorResponse('У клиента не указан email', 422);
         }

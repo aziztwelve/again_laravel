@@ -55,18 +55,14 @@ class TelegramService
         // сможет ответить в диалоге: адаптер не найдёт бота для chat_id.
         $this->ensureTelegraphChat($telegramUserId, $requestData, $botToken);
 
-        $conversation = null;
+        // Только по id собеседника: у клиента может быть несколько аккаунтов Telegram,
+        // и ответ должен уйти в тот, с которого написали.
+        $conversation = Conversation::where('external_id', (string) $telegramUserId)
+            ->where('source', 'telegram')
+            ->first();
 
-        if ($client_profile) {
-            $conversation = Conversation::where('client_id', $client_profile->client_id)
-                ->where('source', 'telegram')
-                ->first();
-        }
-
-        if (!$conversation) {
-            $conversation = Conversation::where('external_id', $telegramUserId)
-                ->where('source', 'telegram')
-                ->first();
+        if ($conversation && $conversation->client_id === null && $client_profile?->client_id) {
+            $conversation->update(['client_id' => $client_profile->client_id]);
         }
 
         if (!$conversation) {

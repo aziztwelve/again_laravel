@@ -2,7 +2,7 @@
 
 namespace App\Console\Commands;
 
-use App\Models\UserProfile;
+use App\Services\Client\ClientContactService;
 use App\Services\Integrations\AmneziaVpnService;
 use App\Services\Messaging\ChatBindingService;
 use App\Services\Telegram\TelegramService;
@@ -92,7 +92,7 @@ class PollTelegramIncomingMessages extends Command
                     $this->chatBindingService->resolveBinding($matches[1] ?? null, 'telegram', (string) $telegramId);
                 }
 
-                $profile = UserProfile::query()->where('telegram_user_id', $telegramId)->first();
+                $profile = app(ClientContactService::class)->findByMessenger('telegram', (string) $telegramId)?->profile;
                 $this->telegramService->findOrCreateConversationAndSendMessage(
                     $telegramId,
                     $profile,

@@ -9,6 +9,7 @@ use App\Models\Order;
 use App\Models\OrderPayment;
 use App\Models\User;
 use App\Models\UserProfile;
+use App\Services\Client\ClientContactService;
 use App\Services\Messaging\ChatBindingService;
 use App\Services\Messaging\ConversationService;
 use App\Services\Telegram\TelegramService;
@@ -90,7 +91,7 @@ class TelegramWebhookHandler extends WebhookHandler
     private function forwardIncomingMessage(string $content): void
     {
         $telegramId = $this->getUserId();
-        $client_profile = UserProfile::where('telegram_user_id', $telegramId)->first();
+        $client_profile = app(ClientContactService::class)->findByMessenger('telegram', (string) $telegramId)?->profile;
         cache()->forget("awaiting_email_$telegramId");
 
         $requestData = $this->request->input('message', []);

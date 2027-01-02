@@ -4,8 +4,7 @@ namespace App\Http\Controllers\Api\Public\WhatsApp;
 
 use App\Http\Controllers\Controller;
 use App\Models\Conversation;
-use App\Models\Client;
-use App\Models\UserProfile;
+use App\Services\Client\ClientContactService;
 use App\Services\Messaging\ConversationService;
 use App\Services\WhatsApp\WhatsAppMediaStore;
 use Illuminate\Http\Request;
@@ -177,18 +176,8 @@ class WhatsAppWebhookController extends Controller
      */
     private function findClientIdByPhone(string $digits): ?int
     {
-        if (strlen($digits) < 10) {
-            return null;
-        }
+        $ids = app(ClientContactService::class)->clientIdsByPhone($digits);
 
-        $ids = UserProfile::query()
-            ->whereNotNull('client_id')
-            ->whereRaw("RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', ''), 10) = ?", [substr($digits, -10)])
-            ->pluck('client_id')
-            ->unique()
-            ->filter(fn ($id) => Client::whereKey($id)->exists())
-            ->values();
-
-        return $ids->count() === 1 ? (int) $ids->first() : null;
+        return count($ids) === 1 ? (int) $ids[0] : null;
     }
 }

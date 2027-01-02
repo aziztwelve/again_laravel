@@ -5,6 +5,7 @@ use App\Http\Controllers\Api\Admin\CartController;
 use App\Http\Controllers\Api\Admin\CategoryController;
 use App\Http\Controllers\Api\Admin\CDEKController;
 use App\Http\Controllers\Api\Admin\ChatsIntegrationController;
+use App\Http\Controllers\Api\Admin\ClientContactController;
 use App\Http\Controllers\Api\Admin\ClientController;
 use App\Http\Controllers\Api\Admin\ColorController;
 use App\Http\Controllers\Api\Admin\ContactRequestController;
@@ -768,6 +769,9 @@ Route::middleware(['auth:sanctum'])->group(function () {
         Route::post('/{conversation}/read', [ConversationController::class, 'markAsRead']);
         Route::post('/{conversation}/unread', [ConversationController::class, 'markAsUnread']);
 
+        // Подобрать клиента для неизвестного чата: варианты и поиск по базе (?search=).
+        Route::get('/{conversation}/client-candidates', [ClientContactController::class, 'candidates']);
+
         // Привязать сохранённого клиента к анонимному диалогу.
         Route::post('/{conversation}/client', [ConversationController::class, 'attachClient']);
 
@@ -1023,6 +1027,8 @@ Route::middleware(['auth:sanctum'])->group(function () {
         //            Route::get('/{client}/edit', [ClientController::class, 'edit'])->name('edit');
         Route::put('/{client}', [ClientController::class, 'update'])->name('update');
         Route::delete('/{client}', [ClientController::class, 'destroy'])->name('destroy');
+        Route::get('/{client}/contacts', [ClientContactController::class, 'index']);
+        Route::post('/{client}/contacts/primary', [ClientContactController::class, 'makePrimary']);
     });
 
     Route::prefix('orders')->name('orders.')->group(function () {

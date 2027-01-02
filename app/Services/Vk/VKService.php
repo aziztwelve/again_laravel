@@ -5,6 +5,7 @@ namespace App\Services\Vk;
 use App\Models\Conversation;
 use App\Models\Client;
 use App\Models\VKSettings;
+use App\Services\Client\ClientContactService;
 use App\Services\File\FileStorageService;
 use App\Services\Messaging\ConversationService;
 use Illuminate\Support\Facades\Log;
@@ -175,9 +176,7 @@ class VKService
     protected function findClient(int $vkUserId): ?Client
     {
         try {
-            $client = Client::whereHas('profile', function ($query) use ($vkUserId) {
-                $query->where('vk_user_id', $vkUserId);
-            })->first();
+            $client = app(ClientContactService::class)->findByMessenger('vk', (string) $vkUserId);
 
             if ($client) {
                 return $client;
