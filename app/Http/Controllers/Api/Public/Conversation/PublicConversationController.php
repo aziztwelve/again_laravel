@@ -4,13 +4,12 @@ namespace App\Http\Controllers\Api\Public\Conversation;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Conversation\SendMessageRequest;
+use App\Models\Client;
 use App\Models\Conversation;
 use App\Models\Message;
 use App\Services\File\FileStorageService;
 use App\Services\Messaging\ConversationService;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Log;
-use mysql_xdevapi\Exception;
 
 class PublicConversationController extends Controller
 {
@@ -27,57 +26,41 @@ class PublicConversationController extends Controller
     }
 
     /**
-     * Получить или создать conversation для клиента
+     * Получить или создать чат сайта для этого браузера.
      * GET /api/public/conversations/client?source=web_chat&external_id=...
+     *
+     * external_id — случайный код, который хранит браузер посетителя, он же ключ к чату. Отдаём только чаты
+     * сайта и только по этому ключу: в остальных каналах external_id — это email, телефон или id мессенджера.
      */
     public function getOrCreateForClient(Request $request)
     {
         $data = $request->validate([
-            'client_id' => 'nullable|exists:clients,id',
-            'source' => 'nullable|in:telegram,whatsapp,web_chat,email,vk,max',
-            'external_id' => 'nullable|string',
+            'source' => 'nullable|in:web_chat',
+            'external_id' => ['required', 'string', 'regex:/^[A-Za-z0-9-]{16,64}$/'],
         ]);
 
-        $source = $data['source'] ?? 'web_chat';
-        $externalId = $data['external_id'] ?? '';
+        $conversation = Conversation::firstOrCreate(
+            ['source' => 'web_chat', 'external_id' => $data['external_id']],
+            ['status' => 'active', 'last_message_at' => now(), 'unread_messages_count' => 0],
+        );
 
-        // Ищем по external_id и source
-        $conversation = Conversation::where('source', $source)
-            ->where('external_id', $externalId)
-            ->when($externalId !== '', function ($query) {
-                return $query;
-            }, function ($query) use ($data) {
-                return $query->where('client_id', $data['client_id']);
-            })
-            ->first();
-
-        if ($conversation) {
-            // Обновляем client_id если его не было
-            if ($data['client_id'] ?? null && !$conversation->client_id) {
-                $conversation->update(['client_id' => $data['client_id']]);
-            }
-        } else {
-            // Создаём новый
-            $conversation = Conversation::create([
-                'client_id' => $data['client_id'] ?? null,
-                'source' => $source,
-                'external_id' => $externalId,
-                'status' => 'active',
-                'last_message_at' => now(),
-                'unread_messages_count' => 0,
-            ]);
+        // Клиент — только из его собственного входа: client_id из запроса может прислать кто угодно.
+        $user = $request->user('sanctum');
+        if ($user instanceof Client && ! $conversation->client_id) {
+            $conversation->update(['client_id' => $user->id]);
         }
 
-        // Загружаем сообщения и связи
-        $conversation->load([
-            'messages.attachments',
-            'client.profile',
-            'assignedUser',
-        ]);
+        $conversation->load('messages.attachments');
 
         return response()->json([
             'success' => true,
-            'data' => $conversation
+            'data' => [
+                'id' => $conversation->id,
+                'source' => $conversation->source,
+                'status' => $conversation->status,
+                'channel' => $conversation->publicChannelName(),
+                'messages' => $conversation->messages->map(fn (Message $message) => $this->messageData($message))->values(),
+            ],
         ], 200);
     }
 
@@ -87,6 +70,7 @@ class PublicConversationController extends Controller
      */
     public function reply(SendMessageRequest $request, Conversation $conversation)
     {
+        $this->ensureOwnChat($request, $conversation);
 
         $validated = $request;
 
@@ -120,7 +104,7 @@ class PublicConversationController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Message sent successfully.',
-                'data' => $message,
+                'data' => $this->messageData($message->loadMissing('attachments')),
             ], 201);
 
         } catch (\Exception $e) {
@@ -142,8 +126,10 @@ class PublicConversationController extends Controller
      * Отметить conversation как прочитанный
      * POST /api/public/conversations/{conversation}/read
      */
-    public function read(Conversation $conversation)
+    public function read(Request $request, Conversation $conversation)
     {
+        $this->ensureOwnChat($request, $conversation);
+
         // Обновляем статусы исходящих сообщений (от оператора) на прочитанные
         $conversation->messages()
             ->where('direction', Message::DIRECTION_OUTGOING)
@@ -160,5 +146,36 @@ class PublicConversationController extends Controller
             'success' => true,
             'message' => 'Conversation marked as read.'
         ], 200);
+    }
+
+    /** Номер чата легко перебрать, поэтому писать и читать можно только с ключом этого чата. */
+    private function ensureOwnChat(Request $request, Conversation $conversation): void
+    {
+        $key = $request->input('external_id');
+
+        abort_unless(
+            $conversation->source === 'web_chat'
+                && is_string($key) && $key !== ''
+                && hash_equals((string) $conversation->external_id, $key),
+            404,
+            'Чат не найден. Обновите страницу.'
+        );
+    }
+
+    /** Только то, что показывает окно чата: без служебных данных (source_data, пути файлов). */
+    private function messageData(Message $message): array
+    {
+        return [
+            'id' => $message->id,
+            'conversation_id' => $message->conversation_id,
+            'direction' => $message->direction,
+            'content' => $message->content,
+            'content_type' => $message->content_type,
+            'status' => $message->status,
+            'created_at' => $message->created_at,
+            'attachments' => $message->attachments
+                ->map(fn ($file) => $file->only(['id', 'message_id', 'type', 'url', 'file_name', 'file_size', 'mime_type']))
+                ->values(),
+        ];
     }
 }

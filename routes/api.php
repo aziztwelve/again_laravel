@@ -427,8 +427,6 @@ Route::get('/colors/used-in-catalog', [ColorController::class, 'get_colors']);
 
 Route::get('reviews/product/{product}', [ReviewController::class, 'productReviews']);
 
-Route::post('/conversations', [ConversationController::class, 'store']);
-
 Route::get('search', [SearchController::class, 'search'])->name('api.search');
 
 Route::prefix('reviews')->group(function () {

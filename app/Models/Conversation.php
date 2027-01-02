@@ -48,4 +48,10 @@ class Conversation extends Model
     {
         return $this->hasOne(Message::class)->latest();
     }
-} 
+
+    /** Открытый канал живых сообщений чата сайта. Имя знает только браузер, у которого есть ключ чата. */
+    public function publicChannelName(): string
+    {
+        return 'public.conversation.'.substr(hash_hmac('sha256', $this->id.'|'.$this->external_id, config('app.key')), 0, 40);
+    }
+}

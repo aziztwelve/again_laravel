@@ -22,12 +22,17 @@ class MessageCreated implements ShouldBroadcast
 
     public function broadcastOn(): array
     {
-        return [
-            // Приватный канал для админов
-            new PrivateChannel('conversation.' . $this->message->conversation_id),
+        // Приватный канал для админов
+        $channels = [new PrivateChannel('conversation.' . $this->message->conversation_id)];
 
-            new Channel('public.conversation.' . $this->message->conversation_id),
-        ];
+        // Посетителю сайта — только его чат, в канал с неугадываемым именем: на открытый канал может
+        // подписаться кто угодно. Переписка из мессенджеров и почты в открытые каналы не уходит.
+        $conversation = $this->message->conversation;
+        if ($conversation?->source === 'web_chat') {
+            $channels[] = new Channel($conversation->publicChannelName());
+        }
+
+        return $channels;
     }
 
     public function broadcastWith(): array
