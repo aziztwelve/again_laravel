@@ -90,6 +90,29 @@ class UtmTrackingTest extends TestCase
         $this->assertDatabaseHas('utm_visits', ['utm_link_id' => $link->id]);
     }
 
+    public function test_long_referrer_is_cut_and_does_not_break_the_redirect(): void
+    {
+        $link = $this->link($this->channel(), ['slug' => 'longref1']);
+        $referrer = 'https://l.instagram.com/?u='.str_repeat('я', 600);
+
+        $this->get('/go/longref1', ['referer' => $referrer])
+            ->assertRedirect('https://example.com/page?utm_source=ig')
+            ->assertPlainCookie('utm_link_id', (string) $link->id);
+
+        $this->assertSame(mb_substr($referrer, 0, 255), UtmVisit::where('utm_link_id', $link->id)->sole()->referrer);
+    }
+
+    public function test_redirect_works_even_when_the_visit_cannot_be_saved(): void
+    {
+        $link = $this->link($this->channel(), ['slug' => 'novisit1']);
+        UtmVisit::creating(fn () => throw new \RuntimeException('visit is not saved'));
+
+        $this->get('/go/novisit1')
+            ->assertRedirect('https://example.com/page?utm_source=ig')
+            ->assertPlainCookie('utm_link_id', (string) $link->id);
+        $this->assertSame(0, UtmVisit::where('utm_link_id', $link->id)->count());
+    }
+
     public function test_long_link_tracker_records_visit_and_returns_to_canonical_long_url(): void
     {
         $channel = $this->channel();

@@ -30,16 +30,23 @@ class UtmRedirectController extends Controller
 
         $ip = $request->ip();
         $userAgent = $request->userAgent();
+        $referrer = $request->headers->get('referer');
 
-        UtmVisit::create([
-            'utm_link_id' => $link->id,
-            'visited_at' => now(),
-            'ip_address' => $ip,
-            'user_agent' => $userAgent,
-            'referrer' => $request->headers->get('referer'),
-            // Хэш для подсчёта уникальных посещений (решение #4).
-            'visitor_hash' => hash('sha256', $ip.'|'.$userAgent),
-        ]);
+        // Статистика не должна мешать переходу: при ошибке записи посетитель всё равно попадает на сайт.
+        try {
+            UtmVisit::create([
+                'utm_link_id' => $link->id,
+                'visited_at' => now(),
+                'ip_address' => $ip,
+                'user_agent' => $userAgent,
+                // В колонке 255 символов, а из Instagram и рекламы адрес бывает длиннее.
+                'referrer' => $referrer === null ? null : mb_substr($referrer, 0, 255),
+                // Хэш для подсчёта уникальных посещений (решение #4).
+                'visitor_hash' => hash('sha256', $ip.'|'.$userAgent),
+            ]);
+        } catch (\Throwable $e) {
+            report($e);
+        }
 
         $cfg = config('utm.attribution');
 

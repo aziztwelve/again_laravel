@@ -36,4 +36,17 @@ class DuplicateOrderMoySkladTest extends TestCase
         Bus::assertDispatched(SyncOrderToMoySkladJob::class, fn ($job) => $job->orderId === $copy->id);
         $this->assertSame('orig-order', $original->fresh()->moysklad_order_uuid);
     }
+
+    public function test_order_placed_on_the_site_can_be_copied_more_than_once(): void
+    {
+        Bus::fake([SyncOrderToMoySkladJob::class]);
+        $key = (string) \Illuminate\Support\Str::uuid();
+        $original = Order::factory()->create(['checkout_idempotency_key' => $key]);
+
+        foreach ([1, 2] as $attempt) {
+            $response = app(OrderController::class)->duplicate($original->fresh())->getData(true);
+            $this->assertNull(Order::findOrFail($response['order']['id'])->checkout_idempotency_key);
+        }
+        $this->assertSame($key, $original->fresh()->checkout_idempotency_key);
+    }
 }

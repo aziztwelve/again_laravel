@@ -1262,6 +1262,8 @@ class OrderController extends Controller
             // Данные выгрузки в МойСклад принадлежат исходному заказу: копия получит свои.
             'moysklad_order_uuid', 'moysklad_synced_at', 'moysklad_demand_uuid', 'moysklad_paymentin_uuid',
             'reservation_expires_at',
+            // Уникальный ключ оформления на сайте: с ним база не принимала копию.
+            'checkout_idempotency_key',
         ];
 
         // Используем getRawOriginal() чтобы получить сырые значения из БД
