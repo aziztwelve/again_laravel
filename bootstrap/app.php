@@ -23,6 +23,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->alias([
             'role' => \App\Http\Middleware\CheckRole::class,
             'permission' => \App\Http\Middleware\CheckPermission::class,
+            'staff' => \App\Http\Middleware\EnsureStaff::class,
         ]);
 
         // Куки, читаемые/ставящиеся на api-роутах (без EncryptCookies в группе):

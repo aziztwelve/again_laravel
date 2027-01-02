@@ -366,7 +366,7 @@ Route::prefix('/public')->group(function () {
 Route::get('/products', [ProductController::class, 'index']);
 
 Route::get('/admin-user', [AuthenticatedSessionController::class, 'get_admin_user'])
-    ->middleware('auth:sanctum');
+    ->middleware(['auth:sanctum', 'staff']);
 
 Route::prefix('/countries')->group(function () {
     Route::get('/', [CountriesController::class, 'countries']);
@@ -458,7 +458,6 @@ Route::middleware('auth:sanctum')->prefix('favorites')->group(function () {
 
 // admin panel api dashboard
 Route::post('/admin-login', [AuthenticatedSessionController::class, 'admin_login']);
-Route::post('/admin-register', [RegisteredUserController::class, 'admin_registration']);
 Route::get('/client-user', [AuthenticatedSessionController::class, 'get_user'])
     ->middleware('auth:sanctum');
 
@@ -476,7 +475,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('logout', [AuthenticatedSessionController::class, 'destroy']);
 });
 
-Route::middleware(['auth:sanctum'])->group(function () {
+// Админка: только сотрудники. Маршруты личного кабинета покупателя внутри группы
+// помечены ->withoutMiddleware('staff'); полный список — в StaffOnlyApiTest.
+Route::middleware(['auth:sanctum', 'staff'])->group(function () {
 
     // Экспорт данных
     Route::prefix('import')->name('import.')->group(function () {
@@ -800,7 +801,7 @@ Route::middleware(['auth:sanctum'])->group(function () {
 
     Route::group(['prefix' => 'promo-code-clients'], function () {
 
-        Route::get('/available-promo-codes', [PromoCodeClientController::class, 'getAvailablePromoCodes']);
+        Route::get('/available-promo-codes', [PromoCodeClientController::class, 'getAvailablePromoCodes'])->withoutMiddleware('staff');
 
         Route::get('', [PromoCodeClientController::class, 'index']);
         // Создать новую связь
@@ -1018,8 +1019,8 @@ Route::middleware(['auth:sanctum'])->group(function () {
 
     Route::group(['prefix' => 'clients'], function () {
 
-        Route::put('/update-profile', [ClientController::class, 'update_profile']);
-        Route::put('/update-delivery-address', [ClientController::class, 'update_delivery_address']);
+        Route::put('/update-profile', [ClientController::class, 'update_profile'])->withoutMiddleware('staff');
+        Route::put('/update-delivery-address', [ClientController::class, 'update_delivery_address'])->withoutMiddleware('staff');
 
         Route::get('/', [ClientController::class, 'index']);
         Route::get('/{client}', [ClientController::class, 'show'])->name('show');
@@ -1047,11 +1048,12 @@ Route::middleware(['auth:sanctum'])->group(function () {
             ]);
         })->name('payment-methods');
         Route::get('/stats', [OrderStatsController::class, 'stats'])->name('stats');
-        Route::get('/user', [OrderController::class, 'getUserOrders']);
+        Route::get('/user', [OrderController::class, 'getUserOrders'])->withoutMiddleware('staff');
         Route::get('/yandex-delivery/analytics', [\App\Http\Controllers\Api\Admin\YandexDeliveryAnalyticsController::class, 'summary'])->name('yandex.analytics');
         Route::get('/yandex-delivery/export', [\App\Http\Controllers\Api\Admin\YandexDeliveryAnalyticsController::class, 'export'])->name('yandex.export');
 
-        Route::get('/{order}', [OrderController::class, 'show'])->name('show');
+        // Покупателю — только свой заказ (canView), нужен странице «Спасибо за заказ».
+        Route::get('/{order}', [OrderController::class, 'show'])->name('show')->withoutMiddleware('staff');
         Route::get('/{order}/view', [OrderViewController::class, 'show'])->name('view');
         Route::post('/{order}/moysklad/sync', [OrderViewController::class, 'syncMoySklad'])->name('moysklad.sync');
         Route::post('/{order}/yandex-delivery/create', [OrderViewController::class, 'createYandexDelivery'])->name('yandex.create');

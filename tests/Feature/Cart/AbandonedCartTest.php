@@ -722,7 +722,7 @@ class AbandonedCartTest extends TestCase
         $client = $this->client(['email' => 'ep@example.com']);
         $cart = $this->cart($client, 'abandoned', now());
 
-        $this->actingAs($client, 'sanctum')
+        $this->actingAs(\App\Models\User::factory()->create(), 'sanctum')
             ->postJson("/api/carts/{$cart->id}/remind")
             ->assertOk()
             ->assertJson(['success' => true]);
@@ -740,7 +740,7 @@ class AbandonedCartTest extends TestCase
         $this->cart($client, 'abandoned', now()->subDay(), ['recovery_token' => 'v1-'.uniqid()]);
         $this->cart($client, 'ordered', now(), ['ordered_at' => now()]);
 
-        $response = $this->actingAs($client, 'sanctum')->getJson('/api/carts?per_page=50');
+        $response = $this->actingAs(\App\Models\User::factory()->create(), 'sanctum')->getJson('/api/carts?per_page=50');
         $response->assertOk();
 
         $row = collect($response->json('data.data'))

@@ -356,7 +356,7 @@ class UniversalCartTest extends TestCase
             'total_discount' => 0,
         ]);
 
-        $response = $this->actingAs($client, 'sanctum')->getJson('/api/carts/analytics');
+        $response = $this->actingAs(\App\Models\User::factory()->create(), 'sanctum')->getJson('/api/carts/analytics');
         $response->assertOk();
 
         $response->assertJsonMissingPath('data.segments');
@@ -388,7 +388,7 @@ class UniversalCartTest extends TestCase
             'total_discount' => 0,
         ]);
 
-        $response = $this->actingAs($client, 'sanctum')->getJson('/api/carts/analytics?date_from='.now()->subDays(7)->toDateString().'&date_to='.now()->toDateString());
+        $response = $this->actingAs(\App\Models\User::factory()->create(), 'sanctum')->getJson('/api/carts/analytics?date_from='.now()->subDays(7)->toDateString().'&date_to='.now()->toDateString());
 
         $response->assertOk()
             ->assertJsonPath('data.period.from', now()->subDays(7)->toDateString())
@@ -442,7 +442,7 @@ class UniversalCartTest extends TestCase
             'sent_at' => now(),
         ]);
 
-        $response = $this->actingAs($client, 'sanctum')->getJson('/api/carts/analytics');
+        $response = $this->actingAs(\App\Models\User::factory()->create(), 'sanctum')->getJson('/api/carts/analytics');
 
         $response->assertOk()
             ->assertJsonPath('data.email_conversion.labels', ['Письмо 1', 'Письмо 2', 'Письмо 3'])

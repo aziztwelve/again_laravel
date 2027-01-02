@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\User;
 use Illuminate\Support\Facades\Broadcast;
 use Illuminate\Support\Facades\Log;
 
@@ -12,17 +13,14 @@ Broadcast::channel('conversation.{conversationId}', function ($user, $conversati
         return false;
     }
 
-    return true;
+    // Покупатель тоже проходит auth:sanctum, а чаты в админке — только для сотрудников.
+    return $user instanceof User;
 
 });
 
 Broadcast::channel('admin.notifications', function ($user) {
 
-    if (!$user) {
-        return false;
-    }
-
-    return true;
+    return $user instanceof User;
 });
 
 

@@ -166,7 +166,8 @@ class OrderManualDiscountTest extends TestCase
         $this->postJson('/api/public/orders', $payload)->assertStatus(422)->assertJsonValidationErrors('manual_discounts');
 
         Sanctum::actingAs(Client::factory()->create());
-        $this->postJson('/api/orders', $payload)->assertStatus(422)->assertJsonValidationErrors('manual_discounts');
+        // Создание заказа в админке — только для сотрудников (EnsureStaff), до проверки полей дело не доходит.
+        $this->postJson('/api/orders', $payload)->assertForbidden();
 
         $order = $this->order([[$this->product(1000), 1]]);
         $this->assertContains($this->postJson("/api/orders/{$order->id}/manual-discounts", ['name' => 'Хочу', 'type' => 'fixed', 'value' => 900])->status(), [401, 403]);
